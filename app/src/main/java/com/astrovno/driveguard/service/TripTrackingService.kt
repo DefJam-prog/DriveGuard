@@ -48,7 +48,7 @@ import java.util.Locale
             if(trip.active) {
                 if(prefs.overlayAuto && !autoShown && overlay.allowed()) { overlay.show(trip,prefs); autoShown = true }
                 overlay.render(trip,prefs)
-                nm.notify(1001, notification(trip))
+                updateNotification(nm, trip)
                 val cameraEvent = trip.nearbyEvents.firstOrNull { it.type == EventType.CAMERA && AlertPolicy.allowed(it, prefs) }
                 if (cameraEvent?.id != lastCameraEventId) {
                     lastCameraEventId = cameraEvent?.id
@@ -94,9 +94,28 @@ import java.util.Locale
             } else overlay.hide()
         } }
     }
-    private fun notification(trip: TripDashboardUiState): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this,MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stop = PendingIntent.getService(this,1,Intent(this,TripTrackingService::class.java).setAction("STOP"),PendingIntent.FLAG_IMMUTABLE)
+    private var lastNotificationHeader: String? = null
+    private var lastNotificationContent: String? = null
+    private var lastNotificationAt = 0L
+    /**
+     * Re-posting the notification is a binder call plus PendingIntent creation on the main
+     * thread. Previously it ran on every state emission (each second and each GPS fix). Now the
+     * trip duration is shown by the system chronometer, and the notification is re-posted only
+     * when its text changes, with speed-only changes limited to one every 2 seconds.
+     */
+    private fun updateNotification(nm: NotificationManager, trip: TripDashboardUiState) {
+        val text = notificationText(trip)
+        val header = "${text.first}|${trip.cameraPromptId}|${trip.startedAt}"
+        val now = SystemClock.elapsedRealtime()
+        if (header == lastNotificationHeader) {
+            if (text.second == lastNotificationContent || now - lastNotificationAt < NOTIFICATION_MIN_INTERVAL_MS) return
+        }
+        lastNotificationHeader = header
+        lastNotificationContent = text.second
+        lastNotificationAt = now
+        nm.notify(1001, notification(trip))
+    }
+    private fun notificationText(trip: TripDashboardUiState): Pair<String, String> {
         val promptId = trip.cameraPromptId
         val title = when {
             promptId != null -> L10n.text("Мобильная камера рядом")
@@ -104,10 +123,18 @@ import java.util.Locale
             else -> L10n.text("DriveGuard · поездка")
         }
         val content = if(promptId != null) L10n.text("Камера сейчас на месте? Выберите действие.")
-            else "${Format.speed(trip.speedMps,session.settings.value.unit)} ${session.settings.value.unit.label} · ${Format.duration(trip.elapsedSeconds)}"
+            else "${Format.speed(trip.speedMps,session.settings.value.unit)} ${session.settings.value.unit.label}"
+        return title to content
+    }
+    private fun notification(trip: TripDashboardUiState): Notification {
+        val open = PendingIntent.getActivity(this, 0, Intent(this,MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val stop = PendingIntent.getService(this,1,Intent(this,TripTrackingService::class.java).setAction("STOP"),PendingIntent.FLAG_IMMUTABLE)
+        val promptId = trip.cameraPromptId
+        val (title, content) = notificationText(trip)
         val builder = NotificationCompat.Builder(this,"trip").setSmallIcon(com.astrovno.driveguard.R.drawable.ic_notification)
             .setContentTitle(title).setContentText(content).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .addAction(0,L10n.text("Завершить"),stop)
+        if (trip.active && trip.startedAt > 0L) builder.setShowWhen(true).setUsesChronometer(true).setWhen(trip.startedAt)
         if(promptId != null) {
             val yes = PendingIntent.getService(this, (promptId * 2).toInt(), Intent(this,TripTrackingService::class.java).setAction("CAMERA_YES:$promptId"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val no = PendingIntent.getService(this, (promptId * 2 + 1).toInt(), Intent(this,TripTrackingService::class.java).setAction("CAMERA_NO:$promptId"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -139,3 +166,5 @@ import java.util.Locale
     override fun onDestroy() { overlay.hide(); if(!stopping) session.stop(); scope.cancel(); voice?.stop(); voice?.shutdown(); super.onDestroy() }
     override fun onBind(intent: Intent?) = null
 }
+
+private const val NOTIFICATION_MIN_INTERVAL_MS = 2_000L
