@@ -2,6 +2,9 @@ package com.astrovno.driveguard.data
 
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.scan
 import kotlinx.coroutines.*
 import com.astrovno.driveguard.domain.*
 import javax.inject.Inject
@@ -17,7 +20,7 @@ data class TripEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val sta
 data class TrackPoint(@PrimaryKey(autoGenerate = true) val id: Long = 0, val tripId: Long, val latitude: Double, val longitude: Double, val time: Long)
 @Entity(tableName = "events")
 data class EventEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val tripId: Long?, val title: String, val time: Long, val source: String, val details: String, val demo: Boolean = false)
-@Entity(tableName = "speed_cameras", indices = [Index("expiresAt"), Index(value = ["osmId"], unique = true)])
+@Entity(tableName = "speed_cameras", indices = [Index("expiresAt"), Index(value = ["osmId"], unique = true), Index(value = ["latitude", "longitude"])])
 data class SpeedCameraEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val latitude: Double,
@@ -80,7 +83,13 @@ data class OsmTruckRestrictionEntity(
     @Transaction suspend fun expire(before: Long) { expireEvents(before); expireTrips(before) }
 }
 @Dao interface SpeedCameraDao {
-    @Query("SELECT * FROM speed_cameras ORDER BY createdAt DESC") fun observeAll(): Flow<List<SpeedCameraEntity>>
+    /**
+     * OSM cameras inside the bounding box (served by the latitude/longitude index) plus all
+     * user-added cameras, which are few and stay visible wherever the user is.
+     */
+    @Query("SELECT * FROM speed_cameras WHERE osmId IS NOT NULL AND latitude BETWEEN :south AND :north AND longitude BETWEEN :west AND :east " +
+        "UNION ALL SELECT * FROM speed_cameras WHERE osmId IS NULL")
+    fun observeBounds(south: Double, west: Double, north: Double, east: Double): Flow<List<SpeedCameraEntity>>
     @Query("SELECT * FROM speed_cameras WHERE expiresAt IS NULL OR expiresAt > :now ORDER BY createdAt DESC") suspend fun active(now: Long): List<SpeedCameraEntity>
     @Insert suspend fun insert(camera: SpeedCameraEntity): Long
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertOsm(cameras: List<SpeedCameraEntity>): List<Long>
@@ -110,7 +119,7 @@ data class OsmTruckRestrictionEntity(
     @Query("SELECT COUNT(*) FROM osm_truck_restrictions") suspend fun count(): Int
     @Query("DELETE FROM osm_truck_restrictions") suspend fun clearAll()
 }
-@Database(entities = [TripEntity::class, TrackPoint::class, EventEntity::class, SpeedCameraEntity::class, TruckRestrictionEntity::class, OsmTruckRestrictionEntity::class], version = 10, exportSchema = true)
+@Database(entities = [TripEntity::class, TrackPoint::class, EventEntity::class, SpeedCameraEntity::class, TruckRestrictionEntity::class, OsmTruckRestrictionEntity::class], version = 11, exportSchema = true)
 abstract class DriveGuardDatabase : RoomDatabase() { abstract fun trips(): TripDao; abstract fun cameras(): SpeedCameraDao; abstract fun truckRestrictions(): TruckRestrictionDao; abstract fun osmTruckRestrictions(): OsmTruckRestrictionDao }
 @Singleton class HistoryRepository @Inject constructor(val dao: TripDao) {
     val trips = dao.observeTrips()
@@ -308,11 +317,34 @@ object OsmTruckRestrictionFilter {
     }
 }
 
+/**
+ * Turns a stream of positions into camera query centres: a new centre is emitted only after
+ * moving more than [SpeedCameraRepository.AROUND_REFRESH_DISTANCE_M] from the previous one,
+ * so the ±5 km bounding-box query is not re-run on every GPS fix.
+ */
+fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kotlinx.coroutines.flow.Flow<Pair<Double, Double>> =
+    scan<Pair<Double, Double>, Pair<Double, Double>?>(null) { anchor, point ->
+        if (anchor == null) return@scan point
+        val moved = FloatArray(1)
+        android.location.Location.distanceBetween(anchor.first, anchor.second, point.first, point.second, moved)
+        if (moved[0] > SpeedCameraRepository.AROUND_REFRESH_DISTANCE_M) point else anchor
+    }.filterNotNull().distinctUntilChanged()
+
 @Singleton class SpeedCameraRepository @Inject constructor(
     private val dao: SpeedCameraDao,
     @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: android.content.Context
 ) {
-    val cameras = dao.observeAll()
+    /** Cameras within a square of ±[radiusMeters] around the point, plus user-added cameras. */
+    fun around(latitude: Double, longitude: Double, radiusMeters: Double = AROUND_RADIUS_M): Flow<List<SpeedCameraEntity>> {
+        val latDelta = radiusMeters / 111_320.0
+        val lonDelta = radiusMeters / (111_320.0 * kotlin.math.abs(kotlin.math.cos(Math.toRadians(latitude))).coerceAtLeast(0.1))
+        return dao.observeBounds(
+            south = (latitude - latDelta).coerceAtLeast(-90.0),
+            west = (longitude - lonDelta).coerceAtLeast(-180.0),
+            north = (latitude + latDelta).coerceAtMost(90.0),
+            east = (longitude + lonDelta).coerceAtMost(180.0)
+        )
+    }
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = okhttp3.OkHttpClient.Builder()
         .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
@@ -336,32 +368,76 @@ object OsmTruckRestrictionFilter {
         val snapshotVersion = "2026-11-25T13:09:00Z"
         if (prefs.getString("snapshot_version", null) == snapshotVersion) return@withContext
         try {
-            val json = appContext.assets.open(OSM_SNAPSHOT_ASSET).bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val features = org.json.JSONObject(json).optJSONArray("features") ?: error("OSM GeoJSON has no features array")
+            // Stream the 16 MB snapshot instead of loading it into a String/JSONObject tree.
             val timestamp = System.currentTimeMillis()
-            val batch = ArrayList<SpeedCameraEntity>(500)
+            val batch = ArrayList<SpeedCameraEntity>(OSM_IMPORT_BATCH_SIZE)
             var imported = 0
-            for (i in 0 until features.length()) {
-                val feature = features.optJSONObject(i) ?: continue
-                val properties = feature.optJSONObject("properties") ?: continue
-                if (properties.optString("highway") != "speed_camera") continue
-                val rawId = properties.optString("@id", feature.optString("id"))
-                val osmId = rawId.substringAfterLast('/').toLongOrNull()?.takeIf { it > 0L } ?: continue
-                val coordinates = feature.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
-                if (coordinates.length() < 2) continue
-                val lon = coordinates.optDouble(0, Double.NaN)
-                val lat = coordinates.optDouble(1, Double.NaN)
-                if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
-                val speed = properties.optString("maxspeed").trim().substringBefore(' ').toIntOrNull()?.takeIf { it in 10..200 }
-                val direction = parseOsmDirection(properties.optString("direction"))
-                batch += SpeedCameraEntity(latitude = lat, longitude = lon, type = "FIXED", directionDegrees = direction,
-                    createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = osmId, bundledOsm = true)
-                if (batch.size == OSM_IMPORT_BATCH_SIZE) {
-                    dao.insertOsm(batch.toList())
-                    imported += batch.size
-                    batch.clear()
+            var sawFeatures = false
+            android.util.JsonReader(java.io.InputStreamReader(appContext.assets.open(OSM_SNAPSHOT_ASSET), Charsets.UTF_8)).use { reader ->
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    if (reader.nextName() != "features") { reader.skipValue(); continue }
+                    sawFeatures = true
+                    reader.beginArray()
+                    while (reader.hasNext()) {
+                        var featureId: String? = null
+                        var propertyId: String? = null
+                        var highway: String? = null
+                        var maxspeed: String? = null
+                        var direction: String? = null
+                        var lon = Double.NaN
+                        var lat = Double.NaN
+                        reader.beginObject()
+                        while (reader.hasNext()) {
+                            when (reader.nextName()) {
+                                "id" -> featureId = reader.nextPrimitiveOrNull()
+                                "properties" -> if (reader.peek() != android.util.JsonToken.BEGIN_OBJECT) reader.skipValue() else {
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        when (reader.nextName()) {
+                                            "@id" -> propertyId = reader.nextPrimitiveOrNull()
+                                            "highway" -> highway = reader.nextPrimitiveOrNull()
+                                            "maxspeed" -> maxspeed = reader.nextPrimitiveOrNull()
+                                            "direction" -> direction = reader.nextPrimitiveOrNull()
+                                            else -> reader.skipValue()
+                                        }
+                                    }
+                                    reader.endObject()
+                                }
+                                "geometry" -> if (reader.peek() != android.util.JsonToken.BEGIN_OBJECT) reader.skipValue() else {
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        if (reader.nextName() == "coordinates" && reader.peek() == android.util.JsonToken.BEGIN_ARRAY) {
+                                            reader.beginArray()
+                                            if (reader.hasNext() && reader.peek() == android.util.JsonToken.NUMBER) lon = reader.nextDouble()
+                                            if (reader.hasNext() && reader.peek() == android.util.JsonToken.NUMBER) lat = reader.nextDouble()
+                                            while (reader.hasNext()) reader.skipValue()
+                                            reader.endArray()
+                                        } else reader.skipValue()
+                                    }
+                                    reader.endObject()
+                                }
+                                else -> reader.skipValue()
+                            }
+                        }
+                        reader.endObject()
+                        if (highway != "speed_camera") continue
+                        val osmId = (propertyId ?: featureId)?.substringAfterLast('/')?.toLongOrNull()?.takeIf { it > 0L } ?: continue
+                        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
+                        val speed = maxspeed.orEmpty().trim().substringBefore(' ').toIntOrNull()?.takeIf { it in 10..200 }
+                        batch += SpeedCameraEntity(latitude = lat, longitude = lon, type = "FIXED", directionDegrees = parseOsmDirection(direction.orEmpty()),
+                            createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = osmId, bundledOsm = true)
+                        if (batch.size >= OSM_IMPORT_BATCH_SIZE) {
+                            dao.insertOsm(batch.toList())
+                            imported += batch.size
+                            batch.clear()
+                        }
+                    }
+                    reader.endArray()
                 }
+                reader.endObject()
             }
+            check(sawFeatures) { "OSM GeoJSON has no features array" }
             if (batch.isNotEmpty()) {
                 dao.insertOsm(batch.toList())
                 imported += batch.size
@@ -371,7 +447,12 @@ object OsmTruckRestrictionFilter {
             android.util.Log.e("DriveGuard", "Could not import bundled OSM camera snapshot", failure)
         }
     }
-    private fun contextPrefs() = appContext.getSharedPreferences("osm_camera_snapshot", android.content.Context.MODE_PRIVATE)
+    /** Reads a string or number as text; null/booleans/objects yield null (and are consumed). */
+    private fun android.util.JsonReader.nextPrimitiveOrNull(): String? = when (peek()) {
+        android.util.JsonToken.STRING, android.util.JsonToken.NUMBER -> nextString()
+        else -> { skipValue(); null }
+    }
+    private fun contextPrefs() =appContext.getSharedPreferences("osm_camera_snapshot", android.content.Context.MODE_PRIVATE)
     /** Refresh nearby OSM records without polling the public API on every GPS fix. */
     suspend fun syncOsmNear(latitude: Double, longitude: Double) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
@@ -474,13 +555,17 @@ object OsmTruckRestrictionFilter {
         require(dao.updateDetails(id, type.name, directionDegrees, speedLimitKmh, expiresAt) == 1)
     }
     suspend fun active() = dao.active(System.currentTimeMillis())
-    private companion object {
-        const val MOBILE_TTL_MS = 6 * 60 * 60_000L
-        const val OSM_IMPORT_BATCH_SIZE = 500
-        const val OSM_SNAPSHOT_ASSET = "osm-speed-cameras.geojson"
-        const val OSM_MIN_SYNC_INTERVAL_MS = 5 * 60_000L
-        const val OSM_MIN_SYNC_DISTANCE_M = 5_000f
-        const val OSM_QUERY_RADIUS_M = 12_000.0
-        const val OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter"
+    companion object {
+        /** Half-size of the camera query square around the current position. */
+        const val AROUND_RADIUS_M = 5_000.0
+        /** Re-query the square only after moving this far from the last query centre. */
+        const val AROUND_REFRESH_DISTANCE_M = 1_500f
+        private const val MOBILE_TTL_MS = 6 * 60 * 60_000L
+        private const val OSM_IMPORT_BATCH_SIZE = 500
+        private const val OSM_SNAPSHOT_ASSET = "osm-speed-cameras.geojson"
+        private const val OSM_MIN_SYNC_INTERVAL_MS = 5 * 60_000L
+        private const val OSM_MIN_SYNC_DISTANCE_M = 5_000f
+        private const val OSM_QUERY_RADIUS_M = 12_000.0
+        private const val OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter"
     }
 }

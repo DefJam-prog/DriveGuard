@@ -17,9 +17,14 @@ import kotlinx.coroutines.launch
     val trips = historyRepository.trips.catch { session.error(L10n.text("Не удалось загрузить историю")); emit(emptyList()) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val history = historyRepository.trips.map { HistoryUiState(it.map(TripEntity::summary), false) }.catch { emit(HistoryUiState(loading = false, error = L10n.text("История недоступна"))) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HistoryUiState())
     val events = historyRepository.events.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-    val cameras = cameraRepository.cameras.map { rows -> rows.filter { it.expiresAt == null || it.expiresAt > System.currentTimeMillis() }.map { row ->
+    val cameras = session.state
+        .map { state -> state.location?.let { it.latitude to it.longitude } ?: (51.0 to 10.0) }
+        .cameraQueryCentres()
+        .flatMapLatest { (lat, lon) -> cameraRepository.around(lat, lon) }
+        .map { rows -> rows.filter { it.expiresAt == null || it.expiresAt > System.currentTimeMillis() }.map { row ->
         SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh)
-    } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    } }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val truckRestrictions = truckRestrictionRepository.restrictions.map { rows -> rows.mapNotNull { row ->
         val type = runCatching { TruckRestrictionKind.valueOf(row.type) }.getOrNull() ?: return@mapNotNull null
         TruckRestrictionUiModel(row.id, row.latitude, row.longitude, type, row.value, row.createdAt)
