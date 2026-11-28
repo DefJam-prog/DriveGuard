@@ -45,13 +45,13 @@ import kotlinx.coroutines.launch
     Scaffold(containerColor = DG.Background, topBar = top, bottomBar = bottom, contentWindowInsets = WindowInsets.safeDrawing, content = content)
 }
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun DriveGuardTopBar(title: String = "DriveGuard", back: Boolean = false, onMenu: () -> Unit, onSettings: (() -> Unit)? = null) {
+@Composable fun DriveGuardTopBar(title: String = "DriveGuard", back: Boolean = false, onMenu: () -> Unit, onSettings: (() -> Unit)? = null, containerColor: Color = DG.Background) {
     CenterAlignedTopAppBar(title = { Row(verticalAlignment = Alignment.CenterVertically) {
         if(title == "DriveGuard") { Icon(androidx.compose.ui.res.painterResource(com.astrovno.driveguard.R.drawable.ic_notification), null, tint = DG.Accent, modifier = Modifier.size(28.dp)); Spacer(Modifier.width(8.dp)) }
         Text(title, style = MaterialTheme.typography.titleLarge)
     } }, navigationIcon = { IconButton(onClick = onMenu) { Icon(if(back) Icons.AutoMirrored.Outlined.ArrowBack else Icons.Outlined.Menu, if(back) L10n.text("Назад") else L10n.text("Меню")) } },
         actions = { if(onSettings != null) IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, L10n.text("Настройки")) } },
-        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = DG.Background))
+        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(containerColor = containerColor))
 }
 @Composable fun DriveGuardBottomNavigation(current: String, onNavigate: (String) -> Unit) {
     NavigationBar(containerColor = DG.Background, tonalElevation = 0.dp) {
