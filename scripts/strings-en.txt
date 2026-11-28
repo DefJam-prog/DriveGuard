@@ -1,0 +1,233 @@
+Install a voice for this language in Android text-to-speech settings
+DriveGuard. Voice notifications are ready
+Text-to-speech is unavailable
+Finish the current trip first
+Cannot start the trip: {0}
+Display over other apps permission was not granted. The window is off.
+Start a trip first
+History
+Settings
+Trip
+Map
+Floating window
+Close
+Finish the trip?
+The trip will be saved in history.
+Trip history is off. This trip will not be saved.
+Finish
+Continue
+Precise location is required
+GPS is used only during a trip to measure speed. Choose precise location in permissions. If the prompt no longer appears, open app settings.
+Android settings
+Display over other apps
+Allow DriveGuard to display your speed over navigation. Tap the window to hide it; it closes when the trip ends.
+Open permission settings
+Cancel
+OK
+Enable GPS
+Precise location permission is missing
+Cannot read settings: {0}
+km/h
+mph
+%.1f mi
+{0} m
+%.1f km
+Roadworks
+Demo
+Cannot recover trip history: {0}
+Cannot apply the history retention period
+Allow precise location to measure speed
+Enable location in Android settings
+Demo roadworks
+Demo
+Test event, not live road data
+History unavailable: {0}
+Cannot save the GPS track
+Cannot save the trip: {0}
+Trip saving failed: {0}
+Change size
+Open DriveGuard
+← Left
+Right →
+↑ Up
+↓ Down
+Hide window
+DriveGuard floating window. Tap for menu
+{0}Speed {1} {2}
+Active trip
+Background GPS speed tracking
+Your speed threshold is exceeded
+DriveGuard · demo
+DriveGuard · trip
+Cannot start GPS tracking: {0}
+Cannot load trip history
+History unavailable
+Cannot save this setting
+Cannot delete the trip
+Cannot clear history
+Back
+Menu
+Speed limit unknown
+Speed limit {0} {1}
+in {0}
+Distance unknown
+Finish trip
+Start trip
+GPS · {0} m
+Searching for GPS
+Permission missing
+GPS is off
+GPS unavailable
+GPS waiting
+Location is out of date
+Trip not started
+Retry
+Ready to drive
+Open map
+Mute sound
+Enable sound
+DEMO MODE · not live road data
+Today
+Yesterday
+Trip details
+Demo trip
+Recording interrupted · saved data
+Trips
+Events
+Clear history
+No trips yet
+Start and finish a trip to see it here.
+Trip history is turned off in settings.
+No events
+Permitted trip events will appear here. A live road data provider is not connected yet.
+The event log is turned off in settings.
+Clear history?
+Completed trips, their GPS tracks and the event log will be deleted from this device.
+Delete
+Trip unavailable
+This record was deleted or is still loading.
+Recording was interrupted. Showing the last saved data.
+Started
+Finished
+Duration
+Distance
+Average speed
+Maximum speed
+No GPS track was recorded.
+Saved track · {0} points
+Recorded GPS track diagram without a map background
+Delete trip
+Delete this trip?
+The trip and its GPS track will be deleted.
+The map around you
+The app downloads OpenStreetMap tiles to display the map. The server receives your IP address and the viewed map area. Your GPS track is not uploaded.
+Allow map downloads
+The speedometer works without internet. Offline packages are not available yet.
+Cannot load the map. Check your internet connection.
+Demo mode · position is not simulated
+Last known location · GPS is out of date
+No current position · start a trip
+North up
+Zoom in
+Zoom out
+Return to your position
+Source: {0}\nUpdated: {1}\nConfidence: {2}
+Vehicle profile
+Truck
+Car
+Sound and voice
+Sound on
+Muted
+Road events
+Categories and restrictions
+Display and offline maps
+History and privacy
+Trip and GPS track storage
+Interface
+Dark theme · English
+About
+Vehicle
+Profile
+Speed units
+Personal speed threshold
+Off
+{0} km/h
+This personal threshold is a reminder, not the road speed limit. A truck profile does not calculate legal road limits.
+Sound alerts
+Voice alerts
+Voice language
+Русский
+Vibration
+Off
+Low
+Medium
+High
+Test sound and voice
+Play a test message
+Show events
+Hazards
+Accidents
+User reports
+Event log
+Stored locally, without coordinates
+No live road event provider is connected. Camera alerts are disabled in all regions. Section 23(1c) of the German StVO restricts their use. There is no country selector to bypass these restrictions.
+Follow the vehicle
+Turn off to rotate the map in your direction of travel
+Default zoom
+Download map over the internet
+OpenStreetMap receives your IP and map area
+Offline maps
+No provider connected
+Road objects
+Configure permitted categories
+No offline package provider is connected yet. OpenStreetMap tiles are not downloaded in bulk. The speedometer continues working without internet.
+Downloaded regions: 0
+Show window
+Available during an active trip
+Size
+Mini · speed only
+Standard · speed and limit
+Extended · speed and event
+Background opacity · {0}%
+Show speed limit
+Show when a trip starts
+Only after explicitly starting a trip and granting permission
+Reset position
+Top left corner
+Preview
+Demo data
+Drag the window with your finger. Tap to open its menu, including movement buttons as an alternative to gestures.
+Save trips
+Only on this device
+Save GPS track
+Precise coordinates; off by default
+Retention period
+7 days
+30 days
+90 days
+Keep indefinitely
+Delete trips, tracks and events
+Theme: dark
+Interface language
+A light theme requires a separate design.
+Units
+Road background
+Reduce animations
+GPS driving companion
+Sources and licenses
+Privacy
+Local data storage
+Legal information
+Limitations and accuracy
+Test data, explicitly marked as demo
+Open-source components
+AndroidX / Compose / Room / DataStore / Navigation — Apache 2.0\nDagger Hilt — Apache 2.0\nKotlin and Coroutines — Apache 2.0\nMapLibre Native — BSD 2-Clause\nMaterial Icons — Apache 2.0\nMap data © OpenStreetMap contributors — ODbL 1.0
+Map: https://www.openstreetmap.org/copyright\nMapLibre: https://github.com/maplibre/maplibre-native\nLicenses and notices are included in assets/licenses.
+There is no account or analytics. Speed is calculated on the device. Trip history is stored locally when enabled; precise GPS tracks are off by default. Your data is excluded from Android backups. You can delete it in history settings.\n\nWhen map downloads are allowed, OpenStreetMap receives your IP address and the tile numbers for the viewed map area. Neither trip history nor GPS tracks are uploaded.\n\nThe system text-to-speech engine may use the network according to its own settings. Background location runs only during an explicitly started trip, with a notification.
+Limitations
+GPS can lag or lose accuracy. Follow road signs and your vehicle instruments. The app does not determine legal speed limits without a reliable provider.\n\nCamera alerts are disabled. Section 23(1c) of the German StVO restricts the use of traffic enforcement warning devices and features by drivers. This app offers no bypass mode.\n\nOnly change settings while safely parked.
+Delete history?
+This cannot be undone.
+Save precise GPS tracks?
+Coordinates will be stored locally only when trip saving is enabled. You can delete them together with the trip.
+Enable

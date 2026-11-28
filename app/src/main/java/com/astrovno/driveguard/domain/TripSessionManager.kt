@@ -1,0 +1,353 @@
+package com.astrovno.driveguard.domain
+import com.astrovno.driveguard.core.L10n
+
+import android.location.Location
+import android.os.SystemClock
+import com.astrovno.driveguard.data.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton class TripSessionManager @Inject constructor(private val location: LocationRepository, private val preferences: SettingsRepository, private val history: HistoryRepository, private val roadData: RoadDataRepository, private val cameraRepository: SpeedCameraRepository, private val restrictionRepository: TruckRestrictionRepository, private val osmRestrictionRepository: OsmTruckRestrictionRepository) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val lock = Mutex()
+    private val mutable = MutableStateFlow(TripDashboardUiState())
+    val state = mutable.asStateFlow()
+    private val cameraRows = MutableStateFlow<List<SpeedCameraEntity>>(emptyList())
+    private val restrictionRows = MutableStateFlow<List<TruckRestrictionEntity>>(emptyList())
+    private val cameraAlertsReported = mutableSetOf<Long>()
+    private val cameraDistanceSamples = mutableMapOf<Long, CameraDistanceSample>()
+    val settings = preferences.settings.onEach { L10n.language = if(it.language == "en") "en" else "ru" }.stateIn(scope, SharingStarted.Eagerly, SettingsUiState())
+    private var ticker: Job? = null
+    private var collector: Job? = null
+    private var roadLookup: Job? = null
+    private var tripId: Long? = null
+    private var previous: Fix? = null
+    private var startedElapsed = 0L
+    private var trackAt = 0L
+    private val ready = scope.async(Dispatchers.IO) {
+        runCatching { history.dao.recoverInterrupted() }.onFailure { error(L10n.text("Не удалось восстановить историю: {0}", it.localizedMessage)) }
+    }
+    init {
+        scope.launch {
+            ready.await()
+            preferences.settings.map { it.retentionDays }.distinctUntilChanged().collect { days ->
+                if(days > 0) runCatching { history.dao.expire(System.currentTimeMillis() - days * 86_400_000L) }
+                    .onFailure { error(L10n.text("Не удалось применить срок хранения истории")) }
+            }
+        }
+        scope.launch {
+            settings.map { it.roadDataConsent }.distinctUntilChanged().collect { enabled ->
+                if (!enabled) {
+                    roadLookup?.cancel()
+                    roadLookup = null
+                    val localEvents = state.value.nearbyEvents.filter(::isLocalRestrictionEvent)
+                    mutable.update { it.copy(limitKmh = null, event = localEvents.firstOrNull { event -> AlertPolicy.allowed(event, settings.value) }, nearbyEvents = localEvents) }
+                    roadData.reset()
+                }
+            }
+        }
+        scope.launch {
+            cameraRepository.cameras.collect { rows ->
+                val now = System.currentTimeMillis()
+                cameraRows.value = rows.filter { it.expiresAt == null || it.expiresAt > now }
+                val liveIds = cameraRows.value.mapTo(mutableSetOf()) { it.id }
+                cameraAlertsReported.retainAll(liveIds)
+                cameraDistanceSamples.keys.retainAll(liveIds)
+                mutable.update { state -> state.copy(cameraPromptId = state.cameraPromptId?.takeIf(liveIds::contains)) }
+                val current = state.value.location
+                if (state.value.active && current != null) updateLocalWarnings(current)
+            }
+        }
+        scope.launch {
+            restrictionRepository.restrictions.collect { rows ->
+                restrictionRows.value = rows
+                val current = state.value.location
+                if (state.value.active && current != null) updateLocalWarnings(current)
+            }
+        }
+        scope.launch {
+            settings.map { listOf(it.truck, it.germanyMode, it.events) }.distinctUntilChanged().collect {
+                val current = state.value.location
+                if (state.value.active && current != null) updateLocalWarnings(current)
+            }
+        }
+        scope.launch {
+            settings.map { it.germanyMode }.distinctUntilChanged().collect { germany ->
+                if (germany) {
+                    cameraAlertsReported.clear()
+                    mutable.update { it.copy(cameraPromptId = null) }
+                }
+            }
+        }
+    }
+    fun error(message: String) { mutable.update { it.copy(error = message) } }
+    fun clearError() { mutable.update { it.copy(error = null) } }
+    fun start(demo: Boolean = false) { scope.launch { lock.withLock {
+        if(state.value.active || state.value.saving) return@withLock
+        ready.await()
+        if(!demo && !location.permitted()) { mutable.value = TripDashboardUiState(quality = LocationQualityUiModel(GpsStatus.DENIED), error = L10n.text("Разрешите точную геолокацию для измерения скорости")); return@withLock }
+        if(!demo && !location.enabled()) { mutable.value = TripDashboardUiState(quality = LocationQualityUiModel(GpsStatus.DISABLED), error = L10n.text("Включите геолокацию в настройках Android")); return@withLock }
+        val now = System.currentTimeMillis()
+        startedElapsed = SystemClock.elapsedRealtime(); previous = null; trackAt = 0
+        cameraAlertsReported.clear()
+        cameraDistanceSamples.clear()
+        roadLookup?.cancel(); roadLookup = null
+        if (!demo) roadData.reset()
+        mutable.value = if(demo) FakeRepository.trip.copy(startedAt = now, elapsedSeconds = 0, distanceMeters = 0.0) else TripDashboardUiState(active = true, startedAt = now, quality = LocationQualityUiModel(GpsStatus.SEARCHING))
+        try {
+            val prefs = settings.value
+            if(prefs.retentionDays > 0) history.dao.expire(now - prefs.retentionDays * 86_400_000L)
+            tripId = if(prefs.history) history.dao.insert(entity()) else null
+            if(demo && prefs.eventLog) history.dao.insert(EventEntity(tripId = tripId, title = L10n.text("Демонстрационные дорожные работы"), time = now, source = L10n.text("Демо"), details = L10n.text("Тестовое событие, не дорожные данные"), demo = true))
+        } catch(e: Exception) { error(L10n.text("История недоступна: {0}", e.localizedMessage)) }
+        if(!demo) collector = scope.launch { location.fixes().catch { error("GPS: ${it.localizedMessage}") }.collect { receive(it) } }
+        ticker = scope.launch {
+            while(isActive && state.value.active) {
+                delay(1000)
+                val s = state.value
+                val seconds = (SystemClock.elapsedRealtime() - startedElapsed) / 1000
+                val quality = when {
+                    s.demo -> s.quality
+                    !location.permitted() -> LocationQualityUiModel(GpsStatus.DENIED, stale = s.location != null)
+                    !location.enabled() -> LocationQualityUiModel(GpsStatus.DISABLED, stale = s.location != null)
+                    s.location == null -> LocationQualityUiModel(GpsStatus.SEARCHING)
+                    !TrackingRules.reliable(s.location, SystemClock.elapsedRealtimeNanos()) -> LocationQualityUiModel(GpsStatus.UNAVAILABLE, s.location.accuracy, true)
+                    else -> s.quality
+                }
+                mutable.update { it.copy(elapsedSeconds = seconds, quality = quality, speedMps = if(quality.status == GpsStatus.AVAILABLE) it.speedMps else null,
+                    distanceMeters = if(s.demo) seconds * (87.0 / 3.6) else it.distanceMeters) }
+                if(seconds % 5 == 0L) checkpoint()
+            }
+        }
+    } } }
+    private suspend fun receive(fix: Fix) {
+        if(!state.value.active || !TrackingRules.reliable(fix, SystemClock.elapsedRealtimeNanos())) return
+        val old = previous
+        val results = FloatArray(1)
+        var delta = 0.0
+        if(old != null) {
+            Location.distanceBetween(old.latitude, old.longitude, fix.latitude, fix.longitude, results)
+            val seconds = (fix.elapsedNanos - old.elapsedNanos) / 1e9f
+            if(TrackingRules.acceptSegment(results[0], seconds, maxOf(old.accuracy, fix.accuracy)) && (fix.speedMps ?: 1f) > .5f) delta = results[0].toDouble()
+        }
+        previous = fix
+        mutable.update { it.copy(speedMps = fix.speedMps, maxSpeedMps = maxOf(it.maxSpeedMps, fix.speedMps ?: 0f), location = fix,
+            distanceMeters = it.distanceMeters + delta, quality = LocationQualityUiModel(GpsStatus.AVAILABLE, fix.accuracy)) }
+        updateLocalWarnings(fix)
+        if (settings.value.roadDataConsent && roadLookup?.isActive != true) {
+            roadLookup = scope.launch {
+                val snapshot = runCatching { roadData.lookup(fix) }.getOrNull()
+                if (snapshot != null && settings.value.roadDataConsent && state.value.active) {
+                    val current = state.value.location
+                    if (current != null) {
+                        val moved = FloatArray(1)
+                        Location.distanceBetween(fix.latitude, fix.longitude, current.latitude, current.longitude, moved)
+                        if (moved[0] <= 250f) {
+                            val localEvents = state.value.nearbyEvents.filter(::isLocalRestrictionEvent)
+                            val allEvents = (snapshot.events + localEvents).sortedBy { it.meters ?: Double.MAX_VALUE }
+                            val visibleEvent = allEvents.firstOrNull { AlertPolicy.allowed(it, settings.value) }
+                            mutable.update { it.copy(limitKmh = snapshot.limitKmh, nearbyEvents = allEvents, event = visibleEvent) }
+                        }
+                    }
+                }
+                if (settings.value.roadDataConsent && state.value.active) {
+                    // Share the public Overpass endpoint sequentially with road lookups.
+                    runCatching { cameraRepository.syncOsmNear(fix.latitude, fix.longitude) }
+                }
+            }
+        } else if (!settings.value.roadDataConsent) {
+            val localEvents = state.value.nearbyEvents.filter(::isLocalRestrictionEvent)
+            val visible = localEvents.firstOrNull { AlertPolicy.allowed(it, settings.value) }
+            mutable.update { it.copy(limitKmh = null, nearbyEvents = localEvents, event = visible) }
+        }
+        val id = tripId
+        if(id != null && settings.value.history && settings.value.track && fix.time - trackAt >= 5000) {
+            trackAt = fix.time
+            try { history.dao.insert(TrackPoint(tripId = id, latitude = fix.latitude, longitude = fix.longitude, time = fix.time)) }
+            catch(e: Exception) { error(L10n.text("Не удалось сохранить трек")) }
+        }
+    }
+    private suspend fun updateLocalWarnings(fix: Fix) {
+        val prefs = settings.value
+        val cameraEnabled = !prefs.germanyMode && prefs.events
+        val truckEnabled = prefs.truck && prefs.events
+        var promptId = state.value.cameraPromptId.takeIf { cameraEnabled }
+        val now = System.currentTimeMillis()
+        val cameraEvents = mutableListOf<RoadEventUiModel>()
+        if (cameraEnabled) for (camera in cameraRows.value) {
+            val kind = runCatching { CameraKind.valueOf(camera.type) }.getOrDefault(CameraKind.FIXED)
+            val meters = FloatArray(3)
+            Location.distanceBetween(fix.latitude, fix.longitude, camera.latitude, camera.longitude, meters)
+            val distance = meters[0].toDouble()
+            if (distance > CAMERA_REARM_DISTANCE_M) {
+                cameraAlertsReported.remove(camera.id)
+                cameraDistanceSamples.remove(camera.id)
+                if (promptId == camera.id && kind != CameraKind.MOBILE) promptId = null
+                continue
+            }
+            val previousSample = cameraDistanceSamples[camera.id]
+            val isNewFix = previousSample?.elapsedNanos != fix.elapsedNanos
+            val distanceIncreasing = isNewFix && previousSample != null &&
+                distance > previousSample.distanceMeters + CAMERA_AWAY_DISTANCE_DELTA_M
+            if (isNewFix) cameraDistanceSamples[camera.id] = CameraDistanceSample(distance.toFloat(), fix.elapsedNanos)
+            val bearingToCamera = meters[1].let { ((it % 360f) + 360f) % 360f }
+            val bearingDifference = fix.bearing?.takeIf { it.isFinite() }?.let { heading ->
+                val normalizedHeading = ((heading % 360f) + 360f) % 360f
+                val raw = kotlin.math.abs(normalizedHeading - bearingToCamera)
+                minOf(raw, 360f - raw)
+            }
+            val hasPassed = distance > CAMERA_PASS_CLEARANCE_M && distanceIncreasing &&
+                bearingDifference != null && bearingDifference > CAMERA_AWAY_HEADING_THRESHOLD_DEGREES
+            if (hasPassed) {
+                if (promptId == camera.id) promptId = null
+                continue
+            }
+            if (distance > CAMERA_PASS_CLEARANCE_M &&
+                (bearingDifference == null || bearingDifference > CAMERA_AHEAD_ANGLE_DEGREES)) continue
+            if (distance > CAMERA_ALERT_RADIUS_M || !directionMatches(camera.directionDegrees, fix.bearing)) continue
+            if (kind == CameraKind.FIXED) cameraAlertsReported.add(camera.id)
+            else if (camera.id !in cameraAlertsReported && promptId == null) {
+                promptId = camera.id
+                cameraAlertsReported.add(camera.id)
+            }
+            cameraEvents += RoadEventUiModel(
+                id = "camera-${camera.id}", type = EventType.CAMERA,
+                title = L10n.text(if (kind == CameraKind.FIXED) "Стационарная камера" else "Мобильная камера"),
+                meters = distance, source = L10n.text("Локальная база"), updatedAt = now,
+                latitude = camera.latitude, longitude = camera.longitude,
+                details = L10n.text("Направление контроля: {0}", camera.directionDegrees?.let(::directionText) ?: L10n.text("оба направления"))
+            )
+        }
+        val restrictionEvents = mutableListOf<RoadEventUiModel>()
+        if (truckEnabled) for (restriction in restrictionRows.value) {
+            val kind = runCatching { TruckRestrictionKind.valueOf(restriction.type) }.getOrNull() ?: continue
+            if (!restriction.value.exceedsTruckProfile(kind)) continue
+            val meters = FloatArray(1)
+            Location.distanceBetween(fix.latitude, fix.longitude, restriction.latitude, restriction.longitude, meters)
+            val distance = meters[0].toDouble()
+            if (distance > TRUCK_RESTRICTION_ALERT_RADIUS_M) continue
+            val isHeight = kind == TruckRestrictionKind.BRIDGE_HEIGHT
+            val valueText = String.format(L10n.locale, "%.1f", restriction.value)
+            restrictionEvents += RoadEventUiModel(
+                id = "restriction-${restriction.id}",
+                type = if (isHeight) EventType.BRIDGE_HEIGHT else EventType.WEIGHT_LIMIT,
+                title = L10n.text(if (isHeight) "Низкий мост" else "Ограничение массы"),
+                meters = distance, source = L10n.text("Локальная база"), updatedAt = now,
+                latitude = restriction.latitude, longitude = restriction.longitude,
+                details = if (isHeight) L10n.text("Высота проезда: {0} м", valueText) else L10n.text("Максимальная масса: {0} т", valueText),
+                restrictionValue = restriction.value
+            )
+        }
+        val osmRows = if (truckEnabled) runCatching {
+            osmRestrictionRepository.nearby(fix.latitude, fix.longitude, TRUCK_RESTRICTION_ALERT_RADIUS_M.toDouble())
+        }.getOrDefault(emptyList()) else emptyList()
+        if (truckEnabled) for (restriction in osmRows) {
+            val kind = runCatching { TruckRestrictionKind.valueOf(restriction.type) }.getOrNull() ?: continue
+            val value = restriction.value ?: continue
+            if (!value.exceedsTruckProfile(kind)) continue
+            val meters = FloatArray(1)
+            Location.distanceBetween(fix.latitude, fix.longitude, restriction.latitude, restriction.longitude, meters)
+            val distance = meters[0].toDouble()
+            if (distance > TRUCK_RESTRICTION_ALERT_RADIUS_M) continue
+            val isHeight = kind == TruckRestrictionKind.BRIDGE_HEIGHT
+            val valueText = String.format(L10n.locale, "%.1f", value)
+            restrictionEvents += RoadEventUiModel(
+                id = "osm-restriction-${restriction.osmWayId}-${restriction.tagKey}",
+                type = if (isHeight) EventType.BRIDGE_HEIGHT else EventType.WEIGHT_LIMIT,
+                title = L10n.text(if (isHeight) "Низкий мост" else "Ограничение массы"),
+                meters = distance, source = L10n.text("OpenStreetMap"), updatedAt = now,
+                latitude = restriction.latitude, longitude = restriction.longitude,
+                restrictionValue = value,
+                details = when {
+                    isHeight -> L10n.text("Ограничение высоты: {0} м", valueText)
+                    restriction.tagKey.startsWith("maxweight") -> L10n.text("Ограничение фактической массы: {0} т", valueText)
+                    else -> L10n.text("Допустимая масса грузовика: {0} т", valueText)
+                }
+            )
+        }
+        val others = state.value.nearbyEvents.filterNot(::isLocalRestrictionEvent)
+        val allEvents = (others + cameraEvents + restrictionEvents).sortedBy { it.meters ?: Double.MAX_VALUE }
+        val visibleEvent = allEvents.firstOrNull { AlertPolicy.allowed(it, prefs) }
+        mutable.update { it.copy(nearbyEvents = allEvents, event = visibleEvent, cameraPromptId = promptId) }
+    }
+
+    private fun isLocalRestrictionEvent(event: RoadEventUiModel): Boolean =
+        event.type == EventType.CAMERA || event.type == EventType.BRIDGE_HEIGHT || event.type == EventType.WEIGHT_LIMIT
+
+    private fun Double.exceedsTruckProfile(kind: TruckRestrictionKind): Boolean {
+        return when (kind) {
+            TruckRestrictionKind.BRIDGE_HEIGHT -> StandardTruckProfile.HEIGHT_M > this
+            TruckRestrictionKind.WEIGHT_LIMIT -> StandardTruckProfile.GROSS_WEIGHT_T > this
+        }
+    }
+
+    private fun directionMatches(direction: Int?, bearing: Float?): Boolean {
+        if (direction == null) return true
+        val heading = bearing?.takeIf { it.isFinite() }?.let { ((it % 360f) + 360f) % 360f } ?: return false
+        val difference = kotlin.math.abs(heading - direction)
+        val angle = minOf(difference, 360f - difference)
+        return angle <= CAMERA_DIRECTION_TOLERANCE_DEGREES || angle >= 180f - CAMERA_DIRECTION_TOLERANCE_DEGREES
+    }
+
+    private fun directionText(degrees: Int): String = when (degrees) {
+        0 -> L10n.text("север")
+        45 -> L10n.text("северо-восток")
+        90 -> L10n.text("восток")
+        135 -> L10n.text("юго-восток")
+        180 -> L10n.text("юг")
+        225 -> L10n.text("юго-запад")
+        270 -> L10n.text("запад")
+        else -> L10n.text("северо-запад")
+    }
+
+    fun confirmCameraPresence(id: Long, present: Boolean) {
+        scope.launch {
+            runCatching { cameraRepository.confirmMobile(id, present) }
+                .onFailure { error(L10n.text("Не удалось обновить мобильную камеру")) }
+            cameraAlertsReported.add(id)
+            if (!present) {
+                val remaining = state.value.nearbyEvents.filterNot { it.id == "camera-$id" }
+                mutable.update { it.copy(cameraPromptId = it.cameraPromptId?.takeIf { prompt -> prompt != id }, nearbyEvents = remaining, event = remaining.firstOrNull { event -> AlertPolicy.allowed(event, settings.value) }) }
+            } else mutable.update { it.copy(cameraPromptId = it.cameraPromptId?.takeIf { prompt -> prompt != id }) }
+        }
+    }
+    private fun entity(finished: Boolean = false) = state.value.let { TripEntity(id = tripId ?: 0, start = it.startedAt, end = System.currentTimeMillis(), seconds = it.elapsedSeconds,
+        meters = it.distanceMeters, maxMps = if(it.demo) 87f / 3.6f else it.maxSpeedMps, demo = it.demo, finished = finished) }
+    private suspend fun checkpoint() {
+        val id = tripId ?: return
+        try {
+            if(!settings.value.history) { history.delete(id); tripId = null }
+            else history.dao.update(entity())
+        } catch(e: Exception) { error(L10n.text("Не удалось сохранить поездку: {0}", e.localizedMessage)) }
+    }
+    fun stop(onDone: () -> Unit = {}) { scope.launch { lock.withLock {
+        ticker?.cancel(); collector?.cancel(); ticker = null; collector = null
+        if(state.value.active) {
+            mutable.update { it.copy(saving = true) }
+            try { tripId?.let { if(settings.value.history) history.dao.update(entity(true)) else history.delete(it) } }
+            catch(e: Exception) { error(L10n.text("Ошибка сохранения поездки: {0}", e.localizedMessage)) }
+            tripId = null; previous = null
+            roadLookup?.cancel(); roadLookup = null
+            cameraAlertsReported.clear()
+            cameraDistanceSamples.clear()
+            mutable.update { it.copy(active = false, saving = false, speedMps = null, event = null, nearbyEvents = emptyList(), cameraPromptId = null, limitKmh = null, quality = LocationQualityUiModel(GpsStatus.IDLE, stale = it.location != null)) }
+        }
+        onDone()
+    } } }
+}
+
+private const val CAMERA_ALERT_RADIUS_M = 1_000f
+private const val CAMERA_REARM_DISTANCE_M = 2_000f
+private const val CAMERA_DIRECTION_TOLERANCE_DEGREES = 65f
+private const val CAMERA_AHEAD_ANGLE_DEGREES = 105f
+private const val CAMERA_PASS_CLEARANCE_M = 20f
+private const val CAMERA_AWAY_DISTANCE_DELTA_M = 1f
+private const val CAMERA_AWAY_HEADING_THRESHOLD_DEGREES = 100f
+private const val TRUCK_RESTRICTION_ALERT_RADIUS_M = 2_000f
+
+private data class CameraDistanceSample(val distanceMeters: Float, val elapsedNanos: Long)
+

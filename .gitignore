@@ -1,0 +1,33 @@
+# Gradle / Kotlin
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+.externalNativeBuild
+.cxx
+
+# IDE
+*.iml
+.idea/
+.DS_Store
+/captures
+
+# Build outputs and manual copies
+artifacts/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# JVM crash dumps and logs
+hs_err_*
+replay_pid*
+*.log
+
+# Signing
+*.jks
+*.keystore
+
+# Tool attachments
+.codex-attachments/

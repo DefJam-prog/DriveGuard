@@ -1,0 +1,5 @@
+const fs=require('fs');const root='app/src/main/java/com/astrovno/driveguard/';function edit(p,f){let s=fs.readFileSync(root+p,'utf8');fs.writeFileSync(root+p,f(s))}
+edit('MainActivity.kt',s=>s.replace('window.isNavigationBarContrastEnforced = false','if(Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false'));
+edit('domain/TripSessionManager.kt',s=>s.replace('preferences.settings.stateIn(scope, SharingStarted.Eagerly, SettingsUiState())','preferences.settings.onEach { L10n.language = if(it.language == "en") "en" else "ru" }.stateIn(scope, SharingStarted.Eagerly, SettingsUiState())').replace('        scope.launch { preferences.settings.map { it.language }.distinctUntilChanged().collect { L10n.language = if(it == "en") "en" else "ru" } }\n',''));
+edit('ui/components/Components.kt',s=>s.replace('Text(event.title, style = MaterialTheme.typography.titleMedium)','Text(if(event.demo) L10n.text("Дорожные работы") else event.title, style = MaterialTheme.typography.titleMedium)'));
+edit('service/OverlayController.kt',s=>s.replace('${it.title}\\n${it.meters?', '${if(it.demo) L10n.text("Дорожные работы") else it.title}\\n${it.meters?'));

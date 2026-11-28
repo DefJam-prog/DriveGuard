@@ -1,0 +1,79 @@
+package com.astrovno.driveguard.ui
+import com.astrovno.driveguard.core.L10n
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.astrovno.driveguard.data.*
+import com.astrovno.driveguard.domain.*
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+
+@HiltViewModel class DriveGuardViewModel @Inject constructor(val session: TripSessionManager, private val preferences: SettingsRepository, private val historyRepository: HistoryRepository, private val cameraRepository: SpeedCameraRepository, private val truckRestrictionRepository: TruckRestrictionRepository, private val osmTruckRestrictionRepository: OsmTruckRestrictionRepository) : ViewModel() {
+    val trip = session.state
+    val settings = session.settings
+    val trips = historyRepository.trips.catch { session.error(L10n.text("Не удалось загрузить историю")); emit(emptyList()) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val history = historyRepository.trips.map { HistoryUiState(it.map(TripEntity::summary), false) }.catch { emit(HistoryUiState(loading = false, error = L10n.text("История недоступна"))) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HistoryUiState())
+    val events = historyRepository.events.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val cameras = cameraRepository.cameras.map { rows -> rows.filter { it.expiresAt == null || it.expiresAt > System.currentTimeMillis() }.map { row ->
+        SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh)
+    } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val truckRestrictions = truckRestrictionRepository.restrictions.map { rows -> rows.mapNotNull { row ->
+        val type = runCatching { TruckRestrictionKind.valueOf(row.type) }.getOrNull() ?: return@mapNotNull null
+        TruckRestrictionUiModel(row.id, row.latitude, row.longitude, type, row.value, row.createdAt)
+    } }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val restrictionMapCell = session.state
+        .map { state -> state.location?.let { it.latitude to it.longitude } ?: (51.0 to 10.0) }
+        .map { (lat, lon) ->
+            (kotlin.math.floor(lat / 0.02) * 0.02 + 0.01) to
+                (kotlin.math.floor(lon / 0.03) * 0.03 + 0.015)
+        }
+        .distinctUntilChanged()
+    val osmTruckRestrictions = restrictionMapCell.flatMapLatest { (lat, lon) ->
+        osmTruckRestrictionRepository.around(lat, lon, 9_000.0)
+    }.map { rows -> rows.mapNotNull { row ->
+        val type = runCatching { TruckRestrictionKind.valueOf(row.type) }.getOrNull() ?: return@mapNotNull null
+        TruckRestrictionUiModel(-row.id, row.latitude, row.longitude, type, row.value, row.importedAt,
+            osmWayId = row.osmWayId, tagKey = row.tagKey, rawValue = row.rawValue, roadName = row.roadName)
+    } }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    fun track(id: Long) = historyRepository.dao.track(id)
+    fun set(key: String, value: Boolean) { viewModelScope.launch { runCatching { preferences.set(key, value) }.onFailure { session.error(L10n.text("Не удалось сохранить настройку")) } } }
+    fun set(key: String, value: Int) { viewModelScope.launch { runCatching { preferences.set(key, value) }.onFailure { session.error(L10n.text("Не удалось сохранить настройку")) } } }
+    fun set(key: String, value: Float) { viewModelScope.launch { runCatching { preferences.set(key, value) }.onFailure { session.error(L10n.text("Не удалось сохранить настройку")) } } }
+    fun set(key: String, value: String) { viewModelScope.launch { runCatching { preferences.set(key, value) }.onFailure { session.error(L10n.text("Не удалось сохранить настройку")) } } }
+    fun delete(id: Long) { viewModelScope.launch { runCatching { historyRepository.delete(id) }.onFailure { session.error(L10n.text("Не удалось удалить поездку")) } } }
+    fun clear() { viewModelScope.launch { runCatching { historyRepository.clear() }.onFailure { session.error(L10n.text("Не удалось очистить историю")) } } }
+    fun addCamera(latitude: Double, longitude: Double, type: CameraKind, directionDegrees: Int?, speedLimitKmh: Int?) {
+        viewModelScope.launch { runCatching { cameraRepository.add(latitude, longitude, type.name, directionDegrees, speedLimitKmh) }
+            .onFailure { session.error(L10n.text("Не удалось сохранить камеру")) } }
+    }
+    fun deleteCamera(id: Long) { viewModelScope.launch { runCatching { cameraRepository.delete(id) }.onFailure { session.error(L10n.text("Не удалось удалить камеру")) } } }
+    fun moveCamera(id: Long, latitude: Double, longitude: Double) {
+        viewModelScope.launch { runCatching { require(!trip.value.active); cameraRepository.move(id, latitude, longitude) }
+            .onFailure { session.error(L10n.text("Не удалось изменить положение камеры")) } }
+    }
+    fun editCamera(id: Long, type: CameraKind, directionDegrees: Int?, speedLimitKmh: Int?) {
+        viewModelScope.launch { runCatching { require(!trip.value.active); cameraRepository.updateDetails(id, type, directionDegrees, speedLimitKmh) }
+            .onFailure { session.error(L10n.text("Не удалось изменить камеру")) } }
+    }
+    fun confirmCamera(id: Long, present: Boolean) = session.confirmCameraPresence(id, present)
+    fun addTruckRestriction(latitude: Double, longitude: Double, type: TruckRestrictionKind, value: Double) {
+        viewModelScope.launch { runCatching { truckRestrictionRepository.add(latitude, longitude, type, value) }
+            .onFailure { session.error(L10n.text("Не удалось сохранить ограничение грузовика")) } }
+    }
+    fun deleteTruckRestriction(id: Long) {
+        viewModelScope.launch { runCatching { truckRestrictionRepository.delete(id) }
+            .onFailure { session.error(L10n.text("Не удалось удалить ограничение грузовика")) } }
+    }
+    fun moveTruckRestriction(id: Long, latitude: Double, longitude: Double) {
+        viewModelScope.launch { runCatching { require(!trip.value.active); truckRestrictionRepository.move(id, latitude, longitude) }
+            .onFailure { session.error(L10n.text("Не удалось изменить положение ограничения")) } }
+    }
+    fun editTruckRestriction(id: Long, type: TruckRestrictionKind, value: Double) {
+        viewModelScope.launch { runCatching { require(!trip.value.active); truckRestrictionRepository.updateValue(id, type, value) }
+            .onFailure { session.error(L10n.text("Не удалось изменить ограничение")) } }
+    }
+}
