@@ -94,6 +94,8 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             else nearestApproachingCamera(trip.location, cameras, cameraHeading)
         }
         val context = LocalContext.current
+        // Decode the road-scene bitmaps in the background before the scenery is first shown.
+        LaunchedEffect(Unit) { SceneryImages.preload(context.applicationContext) }
         LaunchedEffect(trip.demo, approach?.camera?.id, settings.sound) {
             if (trip.demo && approach != null && settings.sound) CameraAlertSound.play(context)
         }
@@ -265,7 +267,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             if(trip.demo) Text(L10n.text("ДЕМОРЕЖИМ · не дорожные данные"), color = DG.Accent, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = if(compactLayout) 2.dp else 8.dp))
             topModeControls()
             speed(Modifier.fillMaxWidth().weight(1f))
-            if (sceneryActive && (settings.road || trip.demo)) RoadStripeExit(stripeProgressState.floatValue, roadBackdropHeight, Modifier.fillMaxWidth().height(if(compactLayout) 12.dp else 16.dp))
+            if (sceneryActive && (settings.road || trip.demo)) RoadStripeExit({ stripeProgressState.floatValue }, roadBackdropHeight, Modifier.fillMaxWidth().height(if(compactLayout) 12.dp else 16.dp))
             else Spacer(Modifier.height(if(compactLayout) 8.dp else if(driving) 12.dp else 20.dp))
             controls()
         }

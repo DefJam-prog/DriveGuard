@@ -30,6 +30,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.tooling.preview.Preview
 import com.astrovno.driveguard.domain.*
 import com.astrovno.driveguard.ui.theme.*
@@ -168,6 +169,26 @@ import kotlinx.coroutines.launch
 }
 @Composable fun LoadingStateView() { Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
 @Composable fun ErrorStateView(message: String, retry: () -> Unit) { Panel { Text(message, color = DG.Danger); TextButton(onClick = retry) { Text(L10n.text("Повторить")) } } }
+/**
+ * Road-scene bitmaps decoded once off the main thread. painterResource() decodes synchronously
+ * during composition, which caused a hitch right when the scenery appeared at trip start.
+ */
+object SceneryImages {
+    private val cache = java.util.concurrent.ConcurrentHashMap<Int, ImageBitmap>()
+    private val ids = intArrayOf(R.drawable.roadside_tree_v1, R.drawable.speed_camera_head_front_lidar_v1, R.drawable.speed_camera_head_rear_lidar_v1)
+    suspend fun preload(context: android.content.Context) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        for (id in ids) if (!cache.containsKey(id)) {
+            runCatching { ImageBitmap.imageResource(context.resources, id).also { it.prepareToDraw() } }
+                .onSuccess { cache[id] = it }
+        }
+    }
+    fun get(id: Int): ImageBitmap? = cache[id]
+}
+/** Uses the preloaded bitmap when ready, otherwise falls back to the regular resource painter. */
+@Composable fun sceneryPainter(id: Int): androidx.compose.ui.graphics.painter.Painter {
+    val cached = SceneryImages.get(id)
+    return if (cached != null) remember(cached) { androidx.compose.ui.graphics.painter.BitmapPainter(cached) } else painterResource(id)
+}
 private data class PassingTree(
     val id: Int,
     val side: Int,
@@ -215,7 +236,10 @@ private data class PassingTree(
                     val cyclesPerSecond = currentSpeedKmh / 40f * 0.4f
                     stripeProgress = (stripeProgress + cyclesPerSecond * elapsedSeconds) % 1f
                     treeAnimationSeconds += elapsedSeconds * (currentSpeedKmh / 100f).coerceIn(0f, 1.5f)
-                    passingTrees.removeAll { treeAnimationSeconds - it.startedAtSeconds >= it.durationSeconds }
+                    // Only write the list when something expired, to avoid a recomposition per frame.
+                    if (passingTrees.any { treeAnimationSeconds - it.startedAtSeconds >= it.durationSeconds }) {
+                        passingTrees.removeAll { treeAnimationSeconds - it.startedAtSeconds >= it.durationSeconds }
+                    }
                     if (treeAnimationSeconds >= nextTreeAtSeconds) {
                         for (side in listOf(-1, 1)) {
                             if (passingTrees.count { it.side == side } < 3 && kotlin.random.Random.nextFloat() < .7f) {
@@ -301,31 +325,54 @@ private data class PassingTree(
                     )
             }
         }
+        // Trees are composed once per tree; their per-frame position and size are applied in the
+        // layout (offset) and draw (graphicsLayer) phases, so the animation clock never triggers
+        // recomposition.
+        val fullTreeSize = 148.dp.coerceAtMost(maxHeight * .76f)
+        val treePainter = sceneryPainter(R.drawable.roadside_tree_v1)
+        val boxWidthPx = with(density) { maxWidth.toPx() }
+        val boxHeightPx = with(density) { maxHeight.toPx() }
+        val fullTreePx = with(density) { fullTreeSize.toPx() }
+        val horizonOffsetPx = with(density) { 14.dp.toPx() }
+        val exitMarginPx = with(density) { 12.dp.toPx() }
+        val minTreePx = with(density) { 10.dp.toPx() }
+        val growTreePx = with(density) { 138.dp.toPx() }
         passingTrees.forEach { tree ->
-            val progress = ((treeAnimationSeconds - tree.startedAtSeconds) / tree.durationSeconds).coerceIn(0f, 1f)
-            val depth = progress * progress
-            val fullTreeSize = 148.dp.coerceAtMost(maxHeight * .76f)
-            val treeSize = (10.dp + 138.dp * depth).coerceAtMost(fullTreeSize)
-            val horizonX = maxWidth / 2 + tree.side * 14.dp
-            val exitX = if (tree.side > 0) maxWidth + fullTreeSize / 2 + 12.dp
-                else -fullTreeSize / 2 - 12.dp
-            val centerX = horizonX + (exitX - horizonX) * depth
-            val footY = maxHeight * (.28f + .72f * depth)
-            val x = centerX - treeSize / 2
-            val y = footY - treeSize
-            Image(
-                painter = painterResource(R.drawable.roadside_tree_v1),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.align(Alignment.TopStart).offset(x = x, y = y).size(treeSize)
-                    .graphicsLayer { scaleX = tree.side.toFloat() }
-            )
+            key(tree.id) {
+                fun depth(): Float {
+                    val progress = ((treeAnimationSeconds - tree.startedAtSeconds) / tree.durationSeconds).coerceIn(0f, 1f)
+                    return progress * progress
+                }
+                Image(
+                    painter = treePainter,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.align(Alignment.TopStart).size(fullTreeSize)
+                        .offset {
+                            val depth = depth()
+                            val horizonX = boxWidthPx / 2f + tree.side * horizonOffsetPx
+                            val exitX = if (tree.side > 0) boxWidthPx + fullTreePx / 2f + exitMarginPx
+                                else -fullTreePx / 2f - exitMarginPx
+                            val centerX = horizonX + (exitX - horizonX) * depth
+                            val footY = boxHeightPx * (.28f + .72f * depth)
+                            // The layer scales around the bottom centre, so place the full-size box
+                            // with its bottom centre on the tree's foot point.
+                            IntOffset((centerX - fullTreePx / 2f).toInt(), (footY - fullTreePx).toInt())
+                        }
+                        .graphicsLayer {
+                            val scale = ((minTreePx + growTreePx * depth()).coerceAtMost(fullTreePx)) / fullTreePx
+                            transformOrigin = TransformOrigin(.5f, 1f)
+                            scaleX = tree.side * scale
+                            scaleY = scale
+                        }
+                )
+            }
         }
         if (exitVisible || (cameraDistanceMeters != null && cameraDistanceMeters in 0f..1000f)) {
             val cameraCenterX = maxWidth * cameraXFraction
             val cameraCenterY = maxHeight * cameraYFraction
             Image(
-                painter = painterResource(if (displayedCameraFacesViewer) R.drawable.speed_camera_head_front_lidar_v1 else R.drawable.speed_camera_head_rear_lidar_v1),
+                painter = sceneryPainter(if (displayedCameraFacesViewer) R.drawable.speed_camera_head_front_lidar_v1 else R.drawable.speed_camera_head_rear_lidar_v1),
                 contentDescription = L10n.text(if (displayedCameraFacesViewer) "Камера скорости впереди, смотрит на вас, {0} м" else "Камера скорости впереди, вид сзади, {0} м", (cameraDistanceMeters ?: 0f).toInt()),
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.align(Alignment.TopStart).offset(x = cameraCenterX - cameraSize / 2, y = cameraCenterY - cameraSize / 2).size(cameraSize)
@@ -334,8 +381,13 @@ private data class PassingTree(
     }
 }
 
-@Composable fun RoadStripeExit(progress: Float, backdropHeight: Dp, modifier: Modifier = Modifier) {
+/**
+ * [progress] is a lambda so the animated value is read only in the draw phase: reading it in
+ * composition would recompose the whole dashboard on every animation frame.
+ */
+@Composable fun RoadStripeExit(progress: () -> Float, backdropHeight: Dp, modifier: Modifier = Modifier) {
     Canvas(modifier) {
+        val progress = progress()
         val backdropPx = backdropHeight.toPx()
         val roadHeight = backdropPx * .72f
         val center = size.width / 2f
