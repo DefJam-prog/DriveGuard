@@ -53,7 +53,9 @@ private data class TruckSignState(val type: EventType, val value: Double?)
     onTruckMode: (Boolean) -> Unit = {}, onLightTheme: (Boolean) -> Unit = {},
     overlayVisible: Boolean, onToggleOverlay: () -> Unit, onCameraApproach: (Boolean, Boolean) -> Unit,
     floatingAction: String?, onFloatingActionHandled: () -> Unit,
-    onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit
+    onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit,
+    /** Colours of "straight ahead" cues, drawn by the app at the top screen edge ([TopEdgeGlow]). */
+    onTopEdgeCues: (List<Color>) -> Unit = {}
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
@@ -300,7 +302,8 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             truckRestriction = truckRestrictionEvent.takeIf { settings.road && !trip.demo },
             // The demo camera has no real position; it is always straight ahead.
             demoCameraAhead = trip.demo && approach != null,
-            enabled = trip.demo || settings.events && trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale
+            enabled = trip.demo || settings.events && trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale,
+            onTopCues = onTopEdgeCues
         )
         if (addCameraDialog) {
             CameraAddDialog(
@@ -396,9 +399,10 @@ private data class EdgeArrowCue(val side: EdgeArrowSide, val color: Color)
     camera: SpeedCameraUiModel?,
     truckRestriction: RoadEventUiModel?,
     demoCameraAhead: Boolean = false,
-    enabled: Boolean
+    enabled: Boolean,
+    onTopCues: (List<Color>) -> Unit
 ) {
-    val cues = remember(fix, heading, camera?.id, truckRestriction?.id, enabled, demoCameraAhead) {
+    val allCues = remember(fix, heading, camera?.id, truckRestriction?.id, enabled, demoCameraAhead) {
         if (!enabled) emptyList()
         else if (demoCameraAhead) listOf(EdgeArrowCue(EdgeArrowSide.UP, CAMERA_CUE_GREEN))
         else if (fix == null || heading?.isFinite() != true) emptyList()
@@ -415,6 +419,13 @@ private data class EdgeArrowCue(val side: EdgeArrowSide, val color: Color)
             }
         }
     }
+    // "Ahead" cues are drawn by the app at the very top of the screen, behind the header
+    // (see TopEdgeGlow); only side/behind cues are drawn inside the dashboard.
+    val topColors = remember(allCues) { allCues.filter { it.side == EdgeArrowSide.UP }.map { it.color } }
+    val latestOnTopCues by rememberUpdatedState(onTopCues)
+    LaunchedEffect(topColors) { latestOnTopCues(topColors) }
+    DisposableEffect(Unit) { onDispose { latestOnTopCues(emptyList()) } }
+    val cues = remember(allCues) { allCues.filter { it.side != EdgeArrowSide.UP } }
     AnimatedVisibility(
         visible = cues.isNotEmpty(),
         enter = fadeIn(tween(220)),
@@ -483,9 +494,12 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawFeatheredEdgeAr
             path.close()
         }
     }
+    drawGlowPath(path, color, size.minDimension * .05f)
+}
+
+/** Outer soft glow, then a brighter, slightly blurred core. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGlowPath(path: android.graphics.Path, color: Color, glow: Float) {
     val nativeCanvas = drawContext.canvas.nativeCanvas
-    val glow = size.minDimension * .05f
-    // Outer soft glow, then a brighter, slightly blurred core.
     listOf(glow to .55f, glow * .3f to .5f).forEach { (blurRadius, alpha) ->
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color.copy(alpha = alpha).toArgb()
@@ -493,6 +507,35 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawFeatheredEdgeAr
             maskFilter = android.graphics.BlurMaskFilter(blurRadius, android.graphics.BlurMaskFilter.Blur.NORMAL)
         }
         nativeCanvas.drawPath(path, paint)
+    }
+}
+
+/**
+ * "Camera ahead" cue: a glowing triangle across the header bar at the very top of the screen,
+ * apex pointing up, so it does not cover the mode switches or the camera window.
+ * Fills [modifier]'s bounds (the header area); the apex sits [top] below its upper edge
+ * (i.e. just under the status bar) and the base on its bottom edge.
+ */
+@Composable fun TopEdgeGlow(colors: List<Color>, top: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifier) {
+    var lastColors by remember { mutableStateOf(colors) }
+    if (colors.isNotEmpty()) lastColors = colors
+    AnimatedVisibility(visible = colors.isNotEmpty(), enter = fadeIn(tween(220)), exit = fadeOut(tween(220)), modifier = modifier) {
+        Canvas(Modifier.fillMaxSize()) {
+            val apexY = top.toPx()
+            val baseY = size.height
+            lastColors.forEachIndexed { index, color ->
+                val spread = if (lastColors.size < 2) 0f else if (index == 0) -.24f else .24f
+                val cx = size.width * (.5f + spread)
+                val half = size.width * .46f
+                val path = android.graphics.Path().apply {
+                    moveTo(cx, apexY)
+                    lineTo(cx + half, baseY)
+                    lineTo(cx - half, baseY)
+                    close()
+                }
+                drawGlowPath(path, color, size.minDimension * .12f)
+            }
+        }
     }
 }
 

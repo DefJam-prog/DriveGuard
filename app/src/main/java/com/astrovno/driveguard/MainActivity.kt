@@ -16,6 +16,7 @@ import androidx.activity.viewModels
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -168,11 +169,19 @@ import kotlinx.coroutines.delay
         else overlayInfo = true
     }
     val topTitle = when { route == "history" -> L10n.text("История"); route.startsWith("settings") -> L10n.text("Настройки"); route.startsWith("details") -> L10n.text("Поездка"); else -> "DriveGuard" }
-    DriveGuardScaffold(top = { DriveGuardTopBar(topTitle, back = route.startsWith("settings") || route.startsWith("details"), onMenu = { if(route.startsWith("settings") || route.startsWith("details")) nav.popBackStack() else menu = true }, onSettings = if(route.startsWith("settings")) null else { { navigate("settings") } }) },
+    var topEdgeCues by remember { mutableStateOf(emptyList<androidx.compose.ui.graphics.Color>()) }
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    DriveGuardScaffold(top = {
+        // The "camera ahead" glow sits behind the header's title and icons.
+        Box(Modifier.background(DG.Background)) {
+            TopEdgeGlow(if (route == "trip") topEdgeCues else emptyList(), top = statusBarTop, modifier = Modifier.matchParentSize())
+            DriveGuardTopBar(topTitle, back = route.startsWith("settings") || route.startsWith("details"), onMenu = { if(route.startsWith("settings") || route.startsWith("details")) nav.popBackStack() else menu = true }, onSettings = if(route.startsWith("settings")) null else { { navigate("settings") } }, containerColor = androidx.compose.ui.graphics.Color.Transparent)
+        }
+    },
         bottom = { if(route == "map" || route == "history") DriveGuardBottomNavigation(route, ::navigate) }) { padding ->
         val duration = if(settings.reduceMotion) 0 else 200
         NavHost(nav, startDestination = "trip", modifier = Modifier.padding(padding), enterTransition = { fadeIn(tween(duration)) }, exitTransition = { fadeOut(tween(duration)) }) {
-            composable("trip") { TripDashboardScreen(displayTrip,settings,cameras,truckRestrictions, onTrip = { if(visualDemo) visualDemo = false else if(trip.active) stopConfirm = true else start() }, onMap = { navigate("map") }, onSound = { vm.set("sound",!settings.sound) }, onAddCamera = vm::addCamera, onDeleteCamera = vm::deleteCamera, onConfirmCamera = vm::confirmCamera, onGermanyMode = { vm.set("germanyMode",it) }, onTruckMode = { vm.set("truck",it) }, onLightTheme = { vm.set("lightTheme",it) }, overlayVisible = overlayVisible, onToggleOverlay = ::toggleOverlay, onCameraApproach = overlay::setCameraApproachAlert, floatingAction = floatingAction, onFloatingActionHandled = consumeFloatingAction, onAddRestriction = vm::addTruckRestriction, onDeleteRestriction = vm::deleteTruckRestriction) }
+            composable("trip") { TripDashboardScreen(displayTrip,settings,cameras,truckRestrictions, onTrip = { if(visualDemo) visualDemo = false else if(trip.active) stopConfirm = true else start() }, onMap = { navigate("map") }, onSound = { vm.set("sound",!settings.sound) }, onAddCamera = vm::addCamera, onDeleteCamera = vm::deleteCamera, onConfirmCamera = vm::confirmCamera, onGermanyMode = { vm.set("germanyMode",it) }, onTruckMode = { vm.set("truck",it) }, onLightTheme = { vm.set("lightTheme",it) }, overlayVisible = overlayVisible, onToggleOverlay = ::toggleOverlay, onCameraApproach = overlay::setCameraApproachAlert, floatingAction = floatingAction, onFloatingActionHandled = consumeFloatingAction, onAddRestriction = vm::addTruckRestriction, onDeleteRestriction = vm::deleteTruckRestriction, onTopEdgeCues = { topEdgeCues = it }) }
             composable("map") {
                 // The OSM snapshot can contain hundreds of thousands of rows. Subscribe to
                 // its location-bounded query only while the map screen is actually visible;
