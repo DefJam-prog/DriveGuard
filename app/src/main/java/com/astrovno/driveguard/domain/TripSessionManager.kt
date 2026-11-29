@@ -51,7 +51,13 @@ import javax.inject.Singleton
             }
         }
         scope.launch {
-            cameraRepository.cameras.collect { rows ->
+            // Only cameras within ±5 km of the position are kept in memory; the query is
+            // re-run after the car has moved ~1.5 km from the previous query centre.
+            state.map { it.location?.let { fix -> fix.latitude to fix.longitude } }
+                .filterNotNull()
+                .cameraQueryCentres()
+                .flatMapLatest { (lat, lon) -> cameraRepository.around(lat, lon) }
+                .collect { rows ->
                 val now = System.currentTimeMillis()
                 cameraRows.value = rows.filter { it.expiresAt == null || it.expiresAt > now }
                 val liveIds = cameraRows.value.mapTo(mutableSetOf()) { it.id }
