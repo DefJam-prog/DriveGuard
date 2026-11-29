@@ -35,6 +35,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
+import com.astrovno.driveguard.R
 import com.astrovno.driveguard.domain.*
 import com.astrovno.driveguard.ui.components.*
 import com.astrovno.driveguard.ui.theme.*
@@ -51,7 +53,11 @@ private data class TruckSignState(val type: EventType, val value: Double?)
     onTruckMode: (Boolean) -> Unit = {}, onLightTheme: (Boolean) -> Unit = {},
     overlayVisible: Boolean, onToggleOverlay: () -> Unit, onCameraApproach: (Boolean, Boolean) -> Unit,
     floatingAction: String?, onFloatingActionHandled: () -> Unit,
-    onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit
+    onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit,
+    /** Colours of "straight ahead" cues, drawn by the app at the top screen edge ([TopEdgeGlow]). */
+    onTopEdgeCues: (List<Color>) -> Unit = {},
+    /** Distance (m) and posted limit of the camera shown on screen, for the floating window. */
+    onCameraApproachDetails: (Float?, Int?) -> Unit = { _, _ -> }
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
@@ -119,7 +125,11 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             cameraHeading?.let { angularDifference(direction.toFloat(), it) <= 90f } ?: true
         } ?: true
         LaunchedEffect(approach?.camera?.id, cameraFacesViewer) { onCameraApproach(approach != null, cameraFacesViewer) }
-        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true) } }
+        // Distance (in the same 50 m steps as shown) and limit for the floating window.
+        val approachStep = approach?.distanceMeters?.let { kotlin.math.round(it / 50f) * 50f }
+        val approachLimit = approach?.camera?.speedLimitKmh
+        LaunchedEffect(approachStep, approachLimit) { onCameraApproachDetails(approach?.distanceMeters, approachLimit) }
+        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true); onCameraApproachDetails(null, null) } }
         val topModeControls: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -175,8 +185,10 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                     stripeProgressState = stripeProgressState,
                     onCameraCenter = { cameraCenter = it }
                 )
-                cameraInfoDistanceMeters?.let { distance ->
-                    CameraApproachBadge(distance, Modifier.align(Alignment.TopCenter).padding(top = 2.dp))
+                // In portrait the camera window sits above the speedometer, between the mode
+                // switches (drawn at the screen level below); landscape keeps it in the speed area.
+                if (landscape) cameraInfoDistanceMeters?.let { distance ->
+                    CameraApproachBadge(distance, settings.unit, cameraFacesViewer, Modifier.align(Alignment.TopStart).padding(top = 2.dp), compact = true)
                 }
                 Column(
                     modifier = if (driving) Modifier.align(Alignment.TopCenter).padding(top = if(compactLayout) (32f * speedScale).dp else 54.dp) else Modifier,
@@ -271,18 +283,33 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             else Spacer(Modifier.height(if(compactLayout) 8.dp else if(driving) 12.dp else 20.dp))
             controls()
         }
+        if (!landscape) AnimatedVisibility(
+            visible = cameraInfoDistanceMeters != null,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(300)),
+            modifier = Modifier.align(Alignment.TopCenter)
+                .padding(top = if (trip.demo) (if (compactLayout) 22.dp else 34.dp) else 4.dp)
+        ) {
+            // Keep the last distance while fading out instead of collapsing to nothing.
+            var lastDistance by remember { mutableFloatStateOf(0f) }
+            cameraInfoDistanceMeters?.let { lastDistance = it }
+            CameraApproachBadge(lastDistance, settings.unit, cameraFacesViewer, compact = compactLayout)
+        }
         if (trip.active) CameraApproachOverlay(
             moving = trip.active && (trip.speedMps ?: 0f) * 3.6f > 2f,
             camera = approach?.camera,
             distanceMeters = approach?.distanceMeters,
             cameraCenter = cameraCenter.takeIf { settings.road || trip.demo }
         )
-        if (trip.active && settings.road && !trip.demo) FeatheredDirectionArrows(
+        if (trip.active) FeatheredDirectionArrows(
             fix = trip.location,
             heading = cameraHeading,
             camera = approach?.camera,
-            truckRestriction = truckRestrictionEvent,
-            enabled = settings.events && trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale
+            truckRestriction = truckRestrictionEvent.takeIf { settings.road && !trip.demo },
+            // The demo camera has no real position; it is always straight ahead.
+            demoCameraAhead = trip.demo && approach != null,
+            enabled = trip.demo || settings.events && trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale,
+            onTopCues = onTopEdgeCues
         )
         if (addCameraDialog) {
             CameraAddDialog(
@@ -377,13 +404,17 @@ private data class EdgeArrowCue(val side: EdgeArrowSide, val color: Color)
     heading: Float?,
     camera: SpeedCameraUiModel?,
     truckRestriction: RoadEventUiModel?,
-    enabled: Boolean
+    demoCameraAhead: Boolean = false,
+    enabled: Boolean,
+    onTopCues: (List<Color>) -> Unit
 ) {
-    val cues = remember(fix, heading, camera?.id, truckRestriction?.id, enabled) {
-        if (!enabled || fix == null || heading?.isFinite() != true) emptyList()
+    val allCues = remember(fix, heading, camera?.id, truckRestriction?.id, enabled, demoCameraAhead) {
+        if (!enabled) emptyList()
+        else if (demoCameraAhead) listOf(EdgeArrowCue(EdgeArrowSide.UP, CAMERA_CUE_GREEN))
+        else if (fix == null || heading?.isFinite() != true) emptyList()
         else buildList {
             camera?.let {
-                directionCue(fix, heading, it.latitude, it.longitude, Color(0xFF2BD978))?.let(::add)
+                directionCue(fix, heading, it.latitude, it.longitude, CAMERA_CUE_GREEN)?.let(::add)
             }
             truckRestriction?.let { event ->
                 val latitude = event.latitude
@@ -394,6 +425,13 @@ private data class EdgeArrowCue(val side: EdgeArrowSide, val color: Color)
             }
         }
     }
+    // "Ahead" cues are drawn by the app at the very top of the screen, behind the header
+    // (see TopEdgeGlow); only side/behind cues are drawn inside the dashboard.
+    val topColors = remember(allCues) { allCues.filter { it.side == EdgeArrowSide.UP }.map { it.color } }
+    val latestOnTopCues by rememberUpdatedState(onTopCues)
+    LaunchedEffect(topColors) { latestOnTopCues(topColors) }
+    DisposableEffect(Unit) { onDispose { latestOnTopCues(emptyList()) } }
+    val cues = remember(allCues) { allCues.filter { it.side != EdgeArrowSide.UP } }
     AnimatedVisibility(
         visible = cues.isNotEmpty(),
         enter = fadeIn(tween(220)),
@@ -436,84 +474,78 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawFeatheredEdgeAr
 ) {
     val width = size.width
     val height = size.height
+    // A wide glowing triangle hugging the screen edge, its apex pointing towards the target.
     val path = android.graphics.Path()
     when (side) {
-        EdgeArrowSide.UP -> {
+        EdgeArrowSide.UP, EdgeArrowSide.DOWN -> {
             val cx = width * .5f + crossOffset
-            val tipY = height * .018f
-            val headY = height * .17f
-            val shaftY = height * .29f
-            val headHalf = width * .43f
-            val shaftHalf = width * .12f
-            path.moveTo(cx, tipY)
-            path.lineTo(cx + headHalf, headY)
-            path.lineTo(cx + shaftHalf, headY)
-            path.lineTo(cx + shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, headY)
-            path.lineTo(cx - headHalf, headY)
+            val edgeY = if (side == EdgeArrowSide.UP) height * .004f else height * .996f
+            val depth = height * .085f
+            val baseY = if (side == EdgeArrowSide.UP) edgeY + depth else edgeY - depth
+            val half = width * .46f
+            path.moveTo(cx, edgeY)
+            path.lineTo(cx + half, baseY)
+            path.lineTo(cx - half, baseY)
             path.close()
         }
-        EdgeArrowSide.DOWN -> {
-            val cx = width * .5f + crossOffset
-            val tipY = height * .982f
-            val headY = height * .83f
-            val shaftY = height * .71f
-            val headHalf = width * .43f
-            val shaftHalf = width * .12f
-            path.moveTo(cx, tipY)
-            path.lineTo(cx + headHalf, headY)
-            path.lineTo(cx + shaftHalf, headY)
-            path.lineTo(cx + shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, headY)
-            path.lineTo(cx - headHalf, headY)
-            path.close()
-        }
-        EdgeArrowSide.RIGHT -> {
+        EdgeArrowSide.LEFT, EdgeArrowSide.RIGHT -> {
             val cy = height * .5f + crossOffset
-            val tipX = width * .982f
-            val headX = width * .83f
-            val shaftX = width * .71f
-            val headHalf = height * .43f
-            val shaftHalf = height * .12f
-            path.moveTo(tipX, cy)
-            path.lineTo(headX, cy + headHalf)
-            path.lineTo(headX, cy + shaftHalf)
-            path.lineTo(shaftX, cy + shaftHalf)
-            path.lineTo(shaftX, cy - shaftHalf)
-            path.lineTo(headX, cy - shaftHalf)
-            path.lineTo(headX, cy - headHalf)
-            path.close()
-        }
-        EdgeArrowSide.LEFT -> {
-            val cy = height * .5f + crossOffset
-            val tipX = width * .018f
-            val headX = width * .17f
-            val shaftX = width * .29f
-            val headHalf = height * .43f
-            val shaftHalf = height * .12f
-            path.moveTo(tipX, cy)
-            path.lineTo(headX, cy + headHalf)
-            path.lineTo(headX, cy + shaftHalf)
-            path.lineTo(shaftX, cy + shaftHalf)
-            path.lineTo(shaftX, cy - shaftHalf)
-            path.lineTo(headX, cy - shaftHalf)
-            path.lineTo(headX, cy - headHalf)
+            val edgeX = if (side == EdgeArrowSide.LEFT) width * .006f else width * .994f
+            val depth = width * .14f
+            val baseX = if (side == EdgeArrowSide.LEFT) edgeX + depth else edgeX - depth
+            val half = height * .2f
+            path.moveTo(edgeX, cy)
+            path.lineTo(baseX, cy + half)
+            path.lineTo(baseX, cy - half)
             path.close()
         }
     }
+    drawGlowPath(path, color, size.minDimension * .05f)
+}
+
+/** Outer soft glow, then a brighter, slightly blurred core. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGlowPath(path: android.graphics.Path, color: Color, glow: Float) {
     val nativeCanvas = drawContext.canvas.nativeCanvas
-    val edgeSoftness = size.minDimension * .075f
-    listOf(edgeSoftness, edgeSoftness * .58f).forEachIndexed { index, blurRadius ->
+    listOf(glow to .55f, glow * .3f to .5f).forEach { (blurRadius, alpha) ->
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color.copy(alpha = if (index == 0) .17f else .12f).toArgb()
+            this.color = color.copy(alpha = alpha).toArgb()
             style = android.graphics.Paint.Style.FILL
             maskFilter = android.graphics.BlurMaskFilter(blurRadius, android.graphics.BlurMaskFilter.Blur.NORMAL)
         }
         nativeCanvas.drawPath(path, paint)
     }
 }
+
+/**
+ * "Camera ahead" cue: a glowing triangle across the header bar at the very top of the screen,
+ * apex pointing up, so it does not cover the mode switches or the camera window.
+ * Fills [modifier]'s bounds (the header area); the apex sits [top] below its upper edge
+ * (i.e. just under the status bar) and the base on its bottom edge.
+ */
+@Composable fun TopEdgeGlow(colors: List<Color>, top: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifier) {
+    var lastColors by remember { mutableStateOf(colors) }
+    if (colors.isNotEmpty()) lastColors = colors
+    AnimatedVisibility(visible = colors.isNotEmpty(), enter = fadeIn(tween(220)), exit = fadeOut(tween(220)), modifier = modifier) {
+        Canvas(Modifier.fillMaxSize()) {
+            val apexY = top.toPx()
+            val baseY = size.height
+            lastColors.forEachIndexed { index, color ->
+                val spread = if (lastColors.size < 2) 0f else if (index == 0) -.24f else .24f
+                val cx = size.width * (.5f + spread)
+                val half = size.width * .46f
+                val path = android.graphics.Path().apply {
+                    moveTo(cx, apexY)
+                    lineTo(cx + half, baseY)
+                    lineTo(cx - half, baseY)
+                    close()
+                }
+                drawGlowPath(path, color, size.minDimension * .12f)
+            }
+        }
+    }
+}
+
+private val CAMERA_CUE_GREEN = Color(0xFF2BD978)
 
 private const val TEST_CAMERA_ID = Long.MIN_VALUE + 47L
 
@@ -537,17 +569,41 @@ private fun nearestApproachingCamera(fix: Fix?, cameras: List<SpeedCameraUiModel
     }.minByOrNull { it.distanceMeters }
 }
 
-@Composable private fun CameraApproachBadge(distanceMeters: Float, modifier: Modifier = Modifier) {
+/** Camera alert window: camera picture with the distance in large red digits. */
+@Composable private fun CameraApproachBadge(
+    distanceMeters: Float,
+    unit: SpeedUnit,
+    facesViewer: Boolean,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val text = Format.cameraDistance(distanceMeters.toDouble(), unit)
     Surface(
-        modifier = modifier.size(width = 82.dp, height = 48.dp),
-        color = DG.Surface,
+        modifier = modifier
+            .width(if (compact) 112.dp else 136.dp)
+            .semantics { contentDescription = L10n.text("Камера через {0}", text) },
+        color = DG.Surface.copy(alpha = .94f),
         contentColor = DG.Text,
-        shape = RoundedCornerShape(14.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, DG.Outline)
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(1.5.dp, DG.Danger.copy(alpha = .55f)),
+        shadowElevation = 6.dp
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(20.dp), tint = DG.Accent)
-            Text(Format.distance(distanceMeters.toDouble()), fontSize = 11.sp, color = DG.Text, maxLines = 1)
+        Column(Modifier.padding(vertical = 6.dp, horizontal = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Image(
+                painter = sceneryPainter(if (facesViewer) R.drawable.speed_camera_head_front_lidar_v1 else R.drawable.speed_camera_head_rear_lidar_v1),
+                contentDescription = null,
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                modifier = Modifier.size(if (compact) 52.dp else 68.dp)
+            )
+            Text(
+                text,
+                color = DG.Danger,
+                fontSize = if (compact) 26.sp else 34.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
         }
     }
 }
