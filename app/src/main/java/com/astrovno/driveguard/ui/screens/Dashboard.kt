@@ -55,7 +55,9 @@ private data class TruckSignState(val type: EventType, val value: Double?)
     floatingAction: String?, onFloatingActionHandled: () -> Unit,
     onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit,
     /** Colours of "straight ahead" cues, drawn by the app at the top screen edge ([TopEdgeGlow]). */
-    onTopEdgeCues: (List<Color>) -> Unit = {}
+    onTopEdgeCues: (List<Color>) -> Unit = {},
+    /** Distance (m) and posted limit of the camera shown on screen, for the floating window. */
+    onCameraApproachDetails: (Float?, Int?) -> Unit = { _, _ -> }
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
@@ -123,7 +125,11 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             cameraHeading?.let { angularDifference(direction.toFloat(), it) <= 90f } ?: true
         } ?: true
         LaunchedEffect(approach?.camera?.id, cameraFacesViewer) { onCameraApproach(approach != null, cameraFacesViewer) }
-        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true) } }
+        // Distance (in the same 50 m steps as shown) and limit for the floating window.
+        val approachStep = approach?.distanceMeters?.let { kotlin.math.round(it / 50f) * 50f }
+        val approachLimit = approach?.camera?.speedLimitKmh
+        LaunchedEffect(approachStep, approachLimit) { onCameraApproachDetails(approach?.distanceMeters, approachLimit) }
+        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true); onCameraApproachDetails(null, null) } }
         val topModeControls: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -571,9 +577,7 @@ private fun nearestApproachingCamera(fix: Fix?, cameras: List<SpeedCameraUiModel
     modifier: Modifier = Modifier,
     compact: Boolean = false
 ) {
-    // Round to 10 m so the large digits do not flicker on every GPS fix.
-    val shown = if (distanceMeters < 1000f) (kotlin.math.round(distanceMeters / 10f) * 10f).toDouble() else distanceMeters.toDouble()
-    val text = Format.distance(shown, unit)
+    val text = Format.cameraDistance(distanceMeters.toDouble(), unit)
     Surface(
         modifier = modifier
             .width(if (compact) 112.dp else 136.dp)

@@ -35,7 +35,9 @@ fun TruckRestrictionUiModel.blocks(settings: SettingsUiState): Boolean {
 data class RoadEventUiModel(
     val id: String, val type: EventType, val title: String, val meters: Double?, val source: String,
     val updatedAt: Long, val demo: Boolean = false, val latitude: Double? = null,
-    val longitude: Double? = null, val details: String = "", val restrictionValue: Double? = null
+    val longitude: Double? = null, val details: String = "", val restrictionValue: Double? = null,
+    /** Posted limit of a speed camera (km/h), when known. */
+    val speedLimitKmh: Int? = null
 )
 data class LocationQualityUiModel(val status: GpsStatus = GpsStatus.IDLE, val accuracy: Float? = null, val stale: Boolean = false)
 data class Fix(val latitude: Double, val longitude: Double, val speedMps: Float?, val accuracy: Float, val bearing: Float?, val elapsedNanos: Long, val time: Long)
@@ -78,6 +80,11 @@ object Format {
     fun speed(mps: Float?, unit: SpeedUnit): String = if (mps == null || !mps.isFinite() || mps < 0) "—" else
         (mps * if (unit == SpeedUnit.KMH) 3.6 else 2.236936).roundToInt().coerceIn(0, 999).toString()
     fun duration(seconds: Long): String = seconds.coerceAtLeast(0).let { String.format(Locale.ROOT, "%02d:%02d:%02d", it / 3600, it / 60 % 60, it % 60) }
+    /** Camera distance in 50 m steps (never below 50 m) so the alert digits stay calm. */
+    fun cameraDistance(meters: Double, unit: SpeedUnit = SpeedUnit.KMH): String {
+        val stepped = if (meters < 975.0) (kotlin.math.round(meters / 50.0) * 50.0).coerceAtLeast(50.0) else meters
+        return distance(stepped, unit)
+    }
     fun distance(meters: Double, unit: SpeedUnit = SpeedUnit.KMH): String = if (unit == SpeedUnit.MPH)
         String.format(L10n.locale, L10n.text("%.1f мили"), meters / 1609.344)
         else if (meters < 1000) L10n.text("{0} м", meters.coerceAtLeast(0.0).roundToInt()) else String.format(L10n.locale, L10n.text("%.1f км"), meters / 1000)

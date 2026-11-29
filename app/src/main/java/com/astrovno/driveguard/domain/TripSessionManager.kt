@@ -225,7 +225,8 @@ import javax.inject.Singleton
                 title = L10n.text(if (kind == CameraKind.FIXED) "Стационарная камера" else "Мобильная камера"),
                 meters = distance, source = L10n.text("Локальная база"), updatedAt = now,
                 latitude = camera.latitude, longitude = camera.longitude,
-                details = L10n.text("Направление контроля: {0}", camera.directionDegrees?.let(::directionText) ?: L10n.text("оба направления"))
+                details = L10n.text("Направление контроля: {0}", camera.directionDegrees?.let(::directionText) ?: L10n.text("оба направления")),
+                speedLimitKmh = camera.speedLimitKmh
             )
         }
         val restrictionEvents = mutableListOf<RoadEventUiModel>()
