@@ -47,6 +47,8 @@ private data class TruckSignState(val type: EventType, val value: Double?)
 
 @Composable fun TripDashboardScreen(
     trip: TripDashboardUiState, settings: SettingsUiState, cameras: List<SpeedCameraUiModel>, restrictions: List<TruckRestrictionUiModel>,
+    /** Total cameras in the database; [cameras] holds only the nearby ones. */
+    cameraCount: Int? = null,
     onTrip: () -> Unit, onMap: () -> Unit, onSound: () -> Unit,
     onAddCamera: (Double, Double, CameraKind, Int?, Int?) -> Unit, onDeleteCamera: (Long) -> Unit,
     onConfirmCamera: (Long, Boolean) -> Unit, onGermanyMode: (Boolean) -> Unit,
@@ -253,7 +255,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                 }, modifier = Modifier.fillMaxWidth().heightIn(min = if(compactLayout) 48.dp else if(driving) 64.dp else 48.dp)) {
                     Icon(Icons.Outlined.Storage, null, Modifier.size(if(driving) 30.dp else 24.dp))
                     Spacer(Modifier.width(10.dp))
-                    Text(L10n.text("База камер · {0}", cameras.size), fontSize = if(driving) 19.sp else MaterialTheme.typography.labelLarge.fontSize)
+                    Text(L10n.text("База камер · {0}", cameraCount ?: cameras.size), fontSize = if(driving) 19.sp else MaterialTheme.typography.labelLarge.fontSize)
                 }
                 trip.event?.takeIf {
                     AlertPolicy.allowed(it, settings) &&
@@ -340,7 +342,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             onWeight = { restrictionChoiceDialog = false; restrictionDialog = TruckRestrictionKind.WEIGHT_LIMIT },
             onDismiss = { restrictionChoiceDialog = false }
         )
-        if (cameraListDialog) CameraListDialog(cameras, onDeleteCamera, onConfirmCamera, { cameraListDialog = false })
+        if (cameraListDialog) CameraListDialog(cameras, cameraCount ?: cameras.size, onDeleteCamera, onConfirmCamera, { cameraListDialog = false })
         restrictionDialog?.let { kind ->
             TruckRestrictionAddDialog(kind, onDismiss = { restrictionDialog = null }, onSave = { value ->
                 val fix = trip.location
@@ -919,13 +921,14 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
     }
 }
 
-@Composable private fun CameraListDialog(cameras: List<SpeedCameraUiModel>, delete: (Long) -> Unit, confirm: (Long, Boolean) -> Unit, onDismiss: () -> Unit) {
+@Composable private fun CameraListDialog(cameras: List<SpeedCameraUiModel>, total: Int, delete: (Long) -> Unit, confirm: (Long, Boolean) -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(L10n.text("База камер · {0}", cameras.size)) },
+        title = { Text(L10n.text("База камер · {0}", total)) },
         text = {
-            if (cameras.isEmpty()) Text(L10n.text("Камер пока нет. Добавьте запись с текущего GPS-положения."))
+            if (cameras.isEmpty()) Text(L10n.text(if (total > 0) "Рядом с вами камер нет. Все камеры базы видны на карте." else "Камер пока нет. Добавьте запись с текущего GPS-положения."))
             else Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(L10n.text("Рядом с вами (до 5 км): {0}", cameras.size), color = DG.Secondary)
                 cameras.forEach { camera ->
                     Panel(Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {

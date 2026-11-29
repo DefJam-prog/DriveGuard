@@ -93,6 +93,7 @@ import kotlinx.coroutines.delay
     val history by vm.history.collectAsStateWithLifecycle()
     val events by vm.events.collectAsStateWithLifecycle()
     val cameras by vm.cameras.collectAsStateWithLifecycle()
+    val cameraCount by vm.cameraCount.collectAsStateWithLifecycle()
     val truckRestrictions by vm.truckRestrictions.collectAsStateWithLifecycle()
     val overlayVisible by overlay.visible.collectAsStateWithLifecycle()
     val floatingAction by floatingActions.collectAsStateWithLifecycle()
@@ -181,7 +182,7 @@ import kotlinx.coroutines.delay
         bottom = { if(route == "map" || route == "history") DriveGuardBottomNavigation(route, ::navigate) }) { padding ->
         val duration = if(settings.reduceMotion) 0 else 200
         NavHost(nav, startDestination = "trip", modifier = Modifier.padding(padding), enterTransition = { fadeIn(tween(duration)) }, exitTransition = { fadeOut(tween(duration)) }) {
-            composable("trip") { TripDashboardScreen(displayTrip,settings,cameras,truckRestrictions, onTrip = { if(visualDemo) visualDemo = false else if(trip.active) stopConfirm = true else start() }, onMap = { navigate("map") }, onSound = { vm.set("sound",!settings.sound) }, onAddCamera = vm::addCamera, onDeleteCamera = vm::deleteCamera, onConfirmCamera = vm::confirmCamera, onGermanyMode = { vm.set("germanyMode",it) }, onTruckMode = { vm.set("truck",it) }, onLightTheme = { vm.set("lightTheme",it) }, overlayVisible = overlayVisible, onToggleOverlay = ::toggleOverlay, onCameraApproach = overlay::setCameraApproachAlert, floatingAction = floatingAction, onFloatingActionHandled = consumeFloatingAction, onAddRestriction = vm::addTruckRestriction, onDeleteRestriction = vm::deleteTruckRestriction, onTopEdgeCues = { topEdgeCues = it }, onCameraApproachDetails = overlay::setCameraApproachDetails) }
+            composable("trip") { TripDashboardScreen(displayTrip,settings,cameras,truckRestrictions, onTrip = { if(visualDemo) visualDemo = false else if(trip.active) stopConfirm = true else start() }, onMap = { navigate("map") }, onSound = { vm.set("sound",!settings.sound) }, onAddCamera = vm::addCamera, onDeleteCamera = vm::deleteCamera, onConfirmCamera = vm::confirmCamera, onGermanyMode = { vm.set("germanyMode",it) }, onTruckMode = { vm.set("truck",it) }, onLightTheme = { vm.set("lightTheme",it) }, overlayVisible = overlayVisible, onToggleOverlay = ::toggleOverlay, onCameraApproach = overlay::setCameraApproachAlert, floatingAction = floatingAction, onFloatingActionHandled = consumeFloatingAction, onAddRestriction = vm::addTruckRestriction, onDeleteRestriction = vm::deleteTruckRestriction, onTopEdgeCues = { topEdgeCues = it }, onCameraApproachDetails = overlay::setCameraApproachDetails, cameraCount = cameraCount) }
             composable("map") {
                 // The OSM snapshot can contain hundreds of thousands of rows. Subscribe to
                 // its location-bounded query only while the map screen is actually visible;
@@ -190,8 +191,13 @@ import kotlinx.coroutines.delay
                 val mapTruckRestrictions = remember(truckRestrictions, osmTruckRestrictions) {
                     truckRestrictions + osmTruckRestrictions
                 }
+                // All cameras in the database: points in the visible area when zoomed in,
+                // SQL grid clusters when zoomed out (see DriveGuardViewModel.mapCameras).
+                val mapCameras by vm.mapCameras.collectAsStateWithLifecycle()
                 MapScreen(
-                trip, settings, cameras, mapTruckRestrictions,
+                trip, settings, mapCameras.cameras, mapTruckRestrictions,
+                cameraClusters = mapCameras.clusters,
+                onViewportChanged = vm::setMapViewport,
                 consent = { vm.set("mapConsent", true) },
                 addCamera = { latitude, longitude, type, direction, limit ->
                     if (!trip.active) vm.addCamera(latitude, longitude, type, direction, limit)

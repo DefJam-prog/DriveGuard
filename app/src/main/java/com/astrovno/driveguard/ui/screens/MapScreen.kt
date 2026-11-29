@@ -58,7 +58,11 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
     editCamera: (Long, CameraKind, Int?, Int?) -> Unit,
     editRestriction: (Long, TruckRestrictionKind, Double) -> Unit,
     deleteCamera: (Long) -> Unit,
-    deleteRestriction: (Long) -> Unit
+    deleteRestriction: (Long) -> Unit,
+    /** Grid clusters shown instead of individual cameras when zoomed out. */
+    cameraClusters: List<com.astrovno.driveguard.ui.CameraClusterUiModel> = emptyList(),
+    /** Reports the visible area (south, west, north, east, zoom) whenever the map stops moving. */
+    onViewportChanged: (Double, Double, Double, Double, Double) -> Unit = { _, _, _, _, _ -> }
 ) {
     if(!settings.mapConsent) {
         Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.Center) {
@@ -94,6 +98,11 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
     val latestTrip by rememberUpdatedState(trip)
     val latestSettings by rememberUpdatedState(settings)
     val latestCameras by rememberUpdatedState(cameras)
+    val latestOnViewport by rememberUpdatedState(onViewportChanged)
+    fun reportViewport(m: MapLibreMap) {
+        val bounds = m.projection.visibleRegion.latLngBounds
+        latestOnViewport(bounds.latitudeSouth, bounds.longitudeWest, bounds.latitudeNorth, bounds.longitudeEast, m.cameraPosition.zoom)
+    }
     val displayRestrictions = remember(restrictions, settings) {
         if (settings.truck) restrictions.filter { it.blocks(settings) } else emptyList()
     }
@@ -118,6 +127,17 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
     fun initializeStyle(style: Style, m: MapLibreMap) {
                 style.addSource(GeoJsonSource("position"))
                 style.addSource(GeoJsonSource("road-events"))
+                style.addSource(GeoJsonSource("camera-clusters"))
+                style.addLayer(CircleLayer("camera-cluster-dots", "camera-clusters").withProperties(
+                    circleRadius(org.maplibre.android.style.expressions.Expression.interpolate(
+                        org.maplibre.android.style.expressions.Expression.linear(),
+                        org.maplibre.android.style.expressions.Expression.get("count"),
+                        org.maplibre.android.style.expressions.Expression.stop(1, 5f),
+                        org.maplibre.android.style.expressions.Expression.stop(10, 9f),
+                        org.maplibre.android.style.expressions.Expression.stop(100, 14f),
+                        org.maplibre.android.style.expressions.Expression.stop(1000, 21f),
+                        org.maplibre.android.style.expressions.Expression.stop(10000, 28f))),
+                    circleColor("#FF4242"), circleOpacity(.78f), circleStrokeColor("#F7FAFC"), circleStrokeWidth(1.5f)))
                 style.addSource(GeoJsonSource("saved-cameras"))
                 style.addSource(GeoJsonSource("saved-bridges"))
                 style.addSource(GeoJsonSource("saved-weight-limits"))
@@ -140,6 +160,7 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
                     m.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(f.latitude, f.longitude), latestSettings.zoom.toDouble()))
                 } ?: m.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(51.0, 10.0), 4.0))
                 styleVersion++
+                reportViewport(m)
     }
     DisposableEffect(view, lifecycle) {
         val observer = LifecycleEventObserver { _, event -> when(event) {
@@ -156,6 +177,7 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
             m.uiSettings.isLogoEnabled = false
             m.uiSettings.isAttributionEnabled = true
             m.addOnCameraMoveStartedListener { reason -> if(reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) following = false }
+            m.addOnCameraIdleListener { reportViewport(m) }
         }
         onDispose { lifecycle.removeObserver(observer); view.onPause(); view.onStop(); view.onDestroy(); map = null }
     }
@@ -215,6 +237,12 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
         map?.getStyle { style ->
             style.getSourceAs<GeoJsonSource>("road-events")?.setGeoJson(org.maplibre.geojson.FeatureCollection.fromFeatures(features))
         }
+    }
+    LaunchedEffect(cameraClusters, map, styleVersion) {
+        val features = cameraClusters.map { cluster ->
+            org.maplibre.geojson.Feature.fromGeometry(Point.fromLngLat(cluster.longitude, cluster.latitude)).apply { addNumberProperty("count", cluster.count) }
+        }
+        map?.getStyle { style -> style.getSourceAs<GeoJsonSource>("camera-clusters")?.setGeoJson(org.maplibre.geojson.FeatureCollection.fromFeatures(features)) }
     }
     LaunchedEffect(cameras, displayRestrictions, map, styleVersion, selectedPoint, positionEditing, draftPosition) {
         map?.getStyle { style -> updateSavedPointSources(style, cameras, displayRestrictions, selectedPoint.takeIf { positionEditing }, draftPosition) }
@@ -283,7 +311,7 @@ private fun mapStyle(nightMode: Boolean) = if (nightMode) """{
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    MapPointLegend("${cameras.size} ${L10n.text("камер")}", androidx.compose.ui.graphics.Color(0xFFFF4242))
+                    MapPointLegend("${cameras.size + cameraClusters.sumOf { it.count }} ${L10n.text("камер")}", androidx.compose.ui.graphics.Color(0xFFFF4242))
                     MapPointLegend("${displayRestrictions.count { it.type == TruckRestrictionKind.BRIDGE_HEIGHT }} ${L10n.text("мостов")}", androidx.compose.ui.graphics.Color(0xFF00BED2))
                     MapPointLegend("${displayRestrictions.count { it.type == TruckRestrictionKind.WEIGHT_LIMIT }} ${L10n.text("ограничений массы")}", androidx.compose.ui.graphics.Color(0xFFF0AA23))
                 }
