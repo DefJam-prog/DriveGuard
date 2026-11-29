@@ -25,6 +25,43 @@ import kotlinx.coroutines.launch
         SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh)
     } }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    /** Total number of cameras in the database, for "База камер · N". */
+    val cameraCount = cameraRepository.activeCount.catch { emit(0) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    private val mapViewport = MutableStateFlow<MapViewport?>(null)
+    /** Called by the map when it stops moving. */
+    fun setMapViewport(south: Double, west: Double, north: Double, east: Double, zoom: Double) {
+        mapViewport.value = MapViewport(south, west, north, east, zoom)
+    }
+    /**
+     * Cameras for the map: every camera in the visible area when zoomed in, or grid clusters
+     * (aggregated in SQL) when zoomed out, so the whole database can be browsed without loading
+     * tens of thousands of points into memory.
+     */
+    val mapCameras: StateFlow<MapCameraLayer> = mapViewport.filterNotNull()
+        .debounce(250)
+        .flatMapLatest { v ->
+            // Pad by a quarter of the view so small pans don't re-query.
+            val padLat = (v.north - v.south) * .25
+            val padLon = (v.east - v.west) * .25
+            val s = (v.south - padLat).coerceAtLeast(-90.0); val n = (v.north + padLat).coerceAtMost(90.0)
+            val w = (v.west - padLon).coerceAtLeast(-180.0); val e = (v.east + padLon).coerceAtMost(180.0)
+            if (v.zoom >= MAP_POINTS_MIN_ZOOM) cameraRepository.inBounds(s, w, n, e, MAP_POINTS_LIMIT).map { rows ->
+                MapCameraLayer(cameras = rows.map { row ->
+                    SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh)
+                })
+            } else {
+                // About 48 screen pixels per grid cell at this zoom.
+                val cell = 48.0 * 360.0 / (256.0 * Math.pow(2.0, v.zoom))
+                cameraRepository.grid(s, w, n, e, cell).map { cells ->
+                    MapCameraLayer(clusters = cells.map { CameraClusterUiModel(it.latitude, it.longitude, it.count) })
+                }
+            }
+        }
+        .catch { emit(MapCameraLayer()) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MapCameraLayer())
     val truckRestrictions = truckRestrictionRepository.restrictions.map { rows -> rows.mapNotNull { row ->
         val type = runCatching { TruckRestrictionKind.valueOf(row.type) }.getOrNull() ?: return@mapNotNull null
         TruckRestrictionUiModel(row.id, row.latitude, row.longitude, type, row.value, row.createdAt)
@@ -82,3 +119,11 @@ import kotlinx.coroutines.launch
             .onFailure { session.error(L10n.text("Не удалось изменить ограничение")) } }
     }
 }
+
+data class MapViewport(val south: Double, val west: Double, val north: Double, val east: Double, val zoom: Double)
+data class CameraClusterUiModel(val latitude: Double, val longitude: Double, val count: Int)
+data class MapCameraLayer(val cameras: List<SpeedCameraUiModel> = emptyList(), val clusters: List<CameraClusterUiModel> = emptyList()) {
+    val total: Int get() = cameras.size + clusters.sumOf { it.count }
+}
+private const val MAP_POINTS_MIN_ZOOM = 9.5
+private const val MAP_POINTS_LIMIT = 5_000

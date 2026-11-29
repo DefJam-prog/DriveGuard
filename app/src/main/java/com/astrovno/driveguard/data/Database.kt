@@ -38,6 +38,8 @@ data class SpeedCameraEntity(
     /** True for records imported from the bundled OSM GeoJSON snapshot. */
     val bundledOsm: Boolean = false
 )
+/** One grid square of cameras on a zoomed-out map. */
+data class CameraGridCell(val gy: Long, val gx: Long, val latitude: Double, val longitude: Double, val count: Int)
 @Entity(tableName = "truck_restrictions")
 data class TruckRestrictionEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -90,6 +92,17 @@ data class OsmTruckRestrictionEntity(
     @Query("SELECT * FROM speed_cameras WHERE osmId IS NOT NULL AND latitude BETWEEN :south AND :north AND longitude BETWEEN :west AND :east " +
         "UNION ALL SELECT * FROM speed_cameras WHERE osmId IS NULL")
     fun observeBounds(south: Double, west: Double, north: Double, east: Double): Flow<List<SpeedCameraEntity>>
+    /** Number of active cameras in the whole database. */
+    @Query("SELECT COUNT(*) FROM speed_cameras WHERE expiresAt IS NULL OR expiresAt > :now")
+    fun observeActiveCount(now: Long): Flow<Int>
+    /** Every active camera inside the map's visible area (no extra user cameras), capped for safety. */
+    @Query("SELECT * FROM speed_cameras WHERE latitude BETWEEN :south AND :north AND longitude BETWEEN :west AND :east AND (expiresAt IS NULL OR expiresAt > :now) LIMIT :limit")
+    fun observeInBounds(south: Double, west: Double, north: Double, east: Double, now: Long, limit: Int): Flow<List<SpeedCameraEntity>>
+    /** Cameras in the visible area aggregated into a grid of [cell]-degree squares, for zoomed-out maps. */
+    @Query("SELECT CAST(ROUND(latitude / :cell) AS INTEGER) AS gy, CAST(ROUND(longitude / :cell) AS INTEGER) AS gx, " +
+        "AVG(latitude) AS latitude, AVG(longitude) AS longitude, COUNT(*) AS count FROM speed_cameras " +
+        "WHERE latitude BETWEEN :south AND :north AND longitude BETWEEN :west AND :east AND (expiresAt IS NULL OR expiresAt > :now) GROUP BY gy, gx")
+    fun observeGrid(south: Double, west: Double, north: Double, east: Double, cell: Double, now: Long): Flow<List<CameraGridCell>>
     @Query("SELECT * FROM speed_cameras WHERE expiresAt IS NULL OR expiresAt > :now ORDER BY createdAt DESC") suspend fun active(now: Long): List<SpeedCameraEntity>
     @Insert suspend fun insert(camera: SpeedCameraEntity): Long
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertOsm(cameras: List<SpeedCameraEntity>): List<Long>
@@ -345,6 +358,12 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             east = (longitude + lonDelta).coerceAtMost(180.0)
         )
     }
+    /** Total number of active cameras in the database (not only the nearby ones). */
+    val activeCount: Flow<Int> = dao.observeActiveCount(System.currentTimeMillis())
+    fun inBounds(south: Double, west: Double, north: Double, east: Double, limit: Int) =
+        dao.observeInBounds(south, west, north, east, System.currentTimeMillis(), limit)
+    fun grid(south: Double, west: Double, north: Double, east: Double, cell: Double) =
+        dao.observeGrid(south, west, north, east, cell, System.currentTimeMillis())
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = okhttp3.OkHttpClient.Builder()
         .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
