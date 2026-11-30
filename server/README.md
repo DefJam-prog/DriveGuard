@@ -10,7 +10,7 @@ Runs on the home server completely apart from Tidoryx:
 | Directory | `~/driveguard/server` (own git repo `~/driveguard`) | `~/tidoryx/server` |
 | pm2 app | `driveguard-api` | `tidoryx-api` |
 | Port | `127.0.0.1:3120` | `127.0.0.1:3110` |
-| Database | `~/driveguard/server/data/driveguard.sqlite` | `~/tidoryx/server/data/tidoryx.sqlite` |
+| Database | PostgreSQL 16 in Docker container `driveguard-postgres` (volume `driveguard-pgdata`, 127.0.0.1:55440) | SQLite `~/tidoryx/server/data/tidoryx.sqlite` |
 | Domain | `driveguard.tavomiestas.lt` (existing wildcard DNS + certificate) | `tidoryx.tavomiestas.lt` |
 | nginx | `/etc/nginx/sites-available/driveguard` | `/etc/nginx/sites-available/tidoryx` |
 
@@ -61,11 +61,23 @@ X-DG-Signature: base64 DER ECDSA-SHA256 over
 From the project folder on the PC:
 
 ```powershell
-scp -r server/package.json server/ecosystem.config.cjs server/README.md server/src server/test server/deploy ubuntu:driveguard/server/
-ssh ubuntu "cd ~/driveguard/server && npm install --omit=dev && npm test && pm2 restart driveguard-api && cd .. && git add -A && git commit -m update"
+scp -r server/package.json server/ecosystem.config.cjs server/docker-compose.yml server/README.md server/src server/test server/deploy ubuntu:driveguard/server/
+ssh ubuntu "cd ~/driveguard/server && npm install && npm test && npm prune --omit=dev && pm2 restart driveguard-api && cd .. && git add -A && git commit -m update"
 ```
 
-First start: `cd ~/driveguard/server && pm2 start ecosystem.config.cjs && pm2 save`.
+First start:
+
+```sh
+cd ~/driveguard/server
+PW=$(openssl rand -hex 24)   # once; stored only in .env (chmod 600, not in git)
+printf 'POSTGRES_PASSWORD=%s\nDATABASE_URL=postgres://driveguard:%s@127.0.0.1:55440/driveguard\n' "$PW" "$PW" >> .env
+docker compose up -d          # PostgreSQL, restarts automatically with Docker
+npm install --omit=dev
+pm2 start ecosystem.config.cjs && pm2 save
+```
+
+The schema is created on startup. Tests use PGlite (PostgreSQL in WebAssembly), so `npm install && npm test`
+needs no running database. Backup: `docker exec driveguard-postgres pg_dump -U driveguard driveguard > backup.sql`.
 
 nginx (needs sudo, done once): see the header of `deploy/nginx-driveguard.conf`.
 

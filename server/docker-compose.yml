@@ -1,0 +1,34 @@
+# PostgreSQL for DriveGuard only. Separate project name, container, volume and port, so it
+# cannot collide with Tidoryx or any other container on this machine.
+#   cd ~/driveguard/server && docker compose up -d
+# POSTGRES_PASSWORD comes from ./.env (generated on first deploy, never committed).
+name: driveguard
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: driveguard-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: driveguard
+      POSTGRES_USER: driveguard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    # Reachable only from this machine (the API runs on the host under pm2).
+    ports:
+      - "127.0.0.1:55440:5432"
+    volumes:
+      - driveguard-pgdata:/var/lib/postgresql/data
+    shm_size: 128mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U driveguard -d driveguard"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+volumes:
+  driveguard-pgdata:
+    name: driveguard-pgdata

@@ -66,7 +66,7 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
   }
 
   /** Checks the signature headers. `spki` is given for registration, otherwise looked up. */
-  function authenticate(req, url, body, spki) {
+  async function authenticate(req, url, body, spki) {
     const id = req.headers['x-dg-device'];
     const ts = Number(req.headers['x-dg-time']);
     const nonce = req.headers['x-dg-nonce'];
@@ -78,13 +78,13 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     if (spki) {
       if (deviceIdFor(spki) !== id) throw new HttpError(401, 'bad_signature');
     } else {
-      device = store.device(id);
+      device = await store.device(id);
       if (!device) throw new HttpError(401, 'unregistered');
-      spki = device.public_key;
+      spki = Buffer.from(device.public_key);
     }
     const message = canonicalString(req.method, url.pathname + url.search, req.headers['x-dg-time'], nonce, body);
     if (!verifySignature(spki, message, signature)) throw new HttpError(401, 'bad_signature');
-    if (!store.useNonce(id, nonce)) throw new HttpError(401, 'replay');
+    if (!(await store.useNonce(id, nonce))) throw new HttpError(401, 'replay');
     return { id, device };
   }
 
@@ -100,7 +100,7 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     const body = parseJson(raw);
     let key;
     try { key = parsePublicKey(body.publicKey); } catch { throw new HttpError(400, 'bad_public_key'); }
-    const { id } = authenticate(req, url, raw, key.der);
+    const { id } = await authenticate(req, url, raw, key.der);
     let verified = false;
     if (integrity?.enabled && body.integrityToken) {
       try {
@@ -113,14 +113,14 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
       }
     }
     if (config.integrityMode === 'strict' && !verified) throw new HttpError(403, 'integrity_required');
-    const { created, device } = store.registerDevice(id, key.der, ipHash(ip), verified);
+    const { created, device } = await store.registerDevice(id, key.der, ipHash(ip), verified);
     return [created ? 201 : 200, { deviceId: id, integrity: device.integrity === 1, serverTime: now() }];
   }
 
   async function report(req, url, ip) {
     limit(`rep-ip:${ip}`, config.limits.reportIpHour);
     const raw = await readBody(req);
-    const { device } = authenticate(req, url, raw);
+    const { device } = await authenticate(req, url, raw);
     const body = parseJson(raw);
     limit(`rep-h:${device.id}`, config.limits.reportDeviceHour);
     limit(`rep-d:${device.id}`, config.limits.reportDeviceDay);
@@ -130,12 +130,12 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     if (!optInt(body.direction, 0, 359)) throw new HttpError(400, 'bad_direction');
     if (!optInt(body.speedLimit, 10, 200)) throw new HttpError(400, 'bad_speed_limit');
     if (distanceM(cLat, cLon, rLat, rLon) > config.reportMaxDistanceM) throw new HttpError(422, 'too_far');
-    store.touch(device.id);
+    await store.touch(device.id);
     if (store.isBanned(device)) {
       // Shadow ban: look successful, change nothing.
       return [201, { status: 'created', camera: { id: randomBytes(12).toString('base64url'), verified: false } }];
     }
-    const result = store.report(device, {
+    const result = await store.report(device, {
       lat: cLat, lon: cLon, type: 'MOBILE', direction: body.direction ?? null, speedLimit: body.speedLimit ?? null,
     });
     if (result.status === 'area_limit') throw new HttpError(429, 'area_limit', { retryAfter: 600 });
@@ -145,32 +145,32 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
   async function vote(req, url, ip, cameraId) {
     limit(`vote-ip:${ip}`, config.limits.voteIpHour);
     const raw = await readBody(req);
-    const { device } = authenticate(req, url, raw);
+    const { device } = await authenticate(req, url, raw);
     const body = parseJson(raw);
     limit(`vote-h:${device.id}`, config.limits.voteDeviceHour);
     if (typeof body.present !== 'boolean') throw new HttpError(400, 'bad_vote');
     const [rLat, rLon] = readCoords(body, 'reporterLat', 'reporterLon');
-    store.touch(device.id);
-    const camera = store.camera(cameraId);
+    await store.touch(device.id);
+    const camera = await store.camera(cameraId);
     if (!camera || camera.deleted) throw new HttpError(404, 'not_found');
     if (distanceM(camera.lat, camera.lon, rLat, rLon) > config.voteMaxDistanceM) throw new HttpError(422, 'too_far');
     if (store.isBanned(device)) return [200, { status: 'ok', camera: publicCamera(camera) }];
-    const result = store.vote(device, cameraId, body.present);
+    const result = await store.vote(device, cameraId, body.present);
     if (result.status === 'gone') throw new HttpError(404, 'not_found');
     return [200, { status: result.status, camera: publicCamera(result.camera) }];
   }
 
-  function pending(req, url) {
-    const { device } = authenticate(req, url, Buffer.alloc(0));
+  async function pending(req, url) {
+    const { device } = await authenticate(req, url, Buffer.alloc(0));
     limit(`pend-h:${device.id}`, config.limits.pendingDeviceHour);
     const pLat = Number(url.searchParams.get('lat'));
     const pLon = Number(url.searchParams.get('lon'));
     if (!lat(pLat) || !lon(pLon)) throw new HttpError(400, 'bad_coordinates');
-    store.touch(device.id);
-    return [200, { cameras: store.pending(pLat, pLon).map(publicCamera), serverTime: now() }];
+    await store.touch(device.id);
+    return [200, { cameras: (await store.pending(pLat, pLon)).map(publicCamera), serverTime: now() }];
   }
 
-  function sync(url, ip) {
+  async function sync(url, ip) {
     limit(`sync:${ip}`, config.limits.syncIpMin);
     const since = Number(url.searchParams.get('since') ?? 0);
     if (!Number.isSafeInteger(since) || since < 0) throw new HttpError(400, 'bad_since');
@@ -181,7 +181,7 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
       if (!check(box[k])) throw new HttpError(400, 'bad_bbox');
     }
     if (box.south > box.north || box.west > box.east) throw new HttpError(400, 'bad_bbox');
-    const result = store.changes(since, box);
+    const result = await store.changes(since, box);
     return [200, { cameras: result.cameras.map(publicCamera), cursor: result.cursor, more: result.more, serverTime: now() }];
   }
 

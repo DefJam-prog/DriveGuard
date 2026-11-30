@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { createApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
-import { openDatabase } from '../src/db.js';
+import { openPglite } from '../src/db.js';
 import { canonicalString, deviceIdFor } from '../src/auth.js';
 import { checkVerdict } from '../src/integrity.js';
 
@@ -13,7 +13,7 @@ const MIN = 60_000;
 async function setup(overrides = {}) {
   let clock = Date.UTC(2026, 10, 30, 12);
   const config = loadConfig({ dataDir: ':memory:', ...overrides });
-  const db = openDatabase(':memory:');
+  const db = await openPglite();
   const app = createApp({ db, config, now: () => clock, log: { warn() {}, error() {} } });
   const server = createServer((req, res) => app.handle(req, res));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -23,7 +23,7 @@ async function setup(overrides = {}) {
     app, config, base,
     advance: (ms) => { clock += ms; },
     now: () => clock,
-    close: () => new Promise((r) => server.close(r)),
+    close: () => new Promise((r) => server.close(r)).then(() => db.close()),
     freshIp: () => `10.0.${Math.floor(ipCounter / 250)}.${(ipCounter++ % 250) + 1}`,
     async device(ip) {
       const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
@@ -83,7 +83,7 @@ test('report needs a second device before it is public, then syncs', async () =>
 
     // Expiry produces a tombstone for clients that already have it.
     t.advance(7 * 60 * MIN);
-    t.app.store.maintain();
+    await t.app.store.maintain();
     feed = await (await fetch(`${t.base}/v1/cameras?since=${cursor}`)).json();
     assert.equal(feed.cameras.length, 1);
     assert.equal(feed.cameras[0].deleted, true);
@@ -125,8 +125,8 @@ test('denials remove a camera and penalise the reporter', async () => {
     t.advance(31 * MIN);
     const created = await a.call('POST', '/v1/cameras', report());
     for (const v of voters) await v.call('POST', `/v1/cameras/${created.json.camera.id}/votes`, { present: false, reporterLat: spot.lat, reporterLon: spot.lon });
-    assert.equal(t.app.store.camera(created.json.camera.id).deleted, 1);
-    assert.equal(t.app.store.device(a.id).score, -2);
+    assert.equal((await t.app.store.camera(created.json.camera.id)).deleted, 1);
+    assert.equal((await t.app.store.device(a.id)).score, -2);
   } finally { await t.close(); }
 });
 
@@ -174,7 +174,7 @@ test('banned devices are silently ignored', async () => {
   const t = await setup();
   try {
     const a = await t.device();
-    t.app.store.q.score.run(-10, a.id);
+    await t.app.store.addScore(a.id, -10);
     const res = await a.call('POST', '/v1/cameras', report());
     assert.equal(res.status, 201);
     t.advance(31 * MIN);

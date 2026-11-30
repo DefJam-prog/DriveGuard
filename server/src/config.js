@@ -17,6 +17,8 @@ export function loadConfig(overrides = {}) {
     port: num('PORT', 3120),
     dataDir: str('DATA_DIR', fileURLToPath(new URL('../data', import.meta.url))),
     packageName: str('ANDROID_PACKAGE', 'com.astrovno.driveguard'),
+    // PostgreSQL in the driveguard-postgres Docker container (see docker-compose.yml / .env).
+    databaseUrl: str('DATABASE_URL', ''),
 
     // Temporary (mobile) cameras.
     cameraTtlMs: num('CAMERA_TTL_MS', 6 * 3600_000),
