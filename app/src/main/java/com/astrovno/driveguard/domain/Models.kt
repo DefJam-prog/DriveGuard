@@ -67,6 +67,7 @@ data class SettingsUiState(
     val overlayOpacity: Float = .95f, val overlayLimit: Boolean = true, val overlayEvents: Boolean = true,
     val overlayX: Int = 24, val overlayY: Int = 100, val language: String = "ru",
     val mapConsent: Boolean = false, val mapNightMode: Boolean = false, val roadDataConsent: Boolean = false,
+    val cameraSync: Boolean = false,
     val autoStartOnLaunch: Boolean = true, val gpsReadyChime: Boolean = true,
     val germanyMode: Boolean = true,
     val truckHeightM: Float = StandardTruckProfile.HEIGHT_M,

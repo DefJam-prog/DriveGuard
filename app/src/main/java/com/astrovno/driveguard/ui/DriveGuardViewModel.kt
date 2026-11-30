@@ -89,7 +89,9 @@ import kotlinx.coroutines.launch
     fun delete(id: Long) { viewModelScope.launch { runCatching { historyRepository.delete(id) }.onFailure { session.error(L10n.text("Не удалось удалить поездку")) } } }
     fun clear() { viewModelScope.launch { runCatching { historyRepository.clear() }.onFailure { session.error(L10n.text("Не удалось очистить историю")) } } }
     fun addCamera(latitude: Double, longitude: Double, type: CameraKind, directionDegrees: Int?, speedLimitKmh: Int?) {
-        viewModelScope.launch { runCatching { cameraRepository.add(latitude, longitude, type.name, directionDegrees, speedLimitKmh) }
+        // A mobile camera is shared only while driving (the server checks the phone is near it).
+        val shareFrom = trip.value.location?.takeIf { trip.value.active && settings.value.cameraSync }?.let { it.latitude to it.longitude }
+        viewModelScope.launch { runCatching { cameraRepository.add(latitude, longitude, type.name, directionDegrees, speedLimitKmh, shareFrom) }
             .onFailure { session.error(L10n.text("Не удалось сохранить камеру")) } }
     }
     fun deleteCamera(id: Long) { viewModelScope.launch { runCatching { cameraRepository.delete(id) }.onFailure { session.error(L10n.text("Не удалось удалить камеру")) } } }

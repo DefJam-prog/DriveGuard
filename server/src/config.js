@@ -1,0 +1,76 @@
+// All tunables in one place. Every value can be overridden by an environment variable
+// of the same name (see ecosystem.config.cjs and .env on the server).
+import { fileURLToPath } from 'node:url';
+
+const num = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new Error(`${name} must be a number`);
+  return value;
+};
+const str = (name, fallback) => process.env[name] ?? fallback;
+
+export function loadConfig(overrides = {}) {
+  return {
+    host: str('HOST', '127.0.0.1'),
+    port: num('PORT', 3120),
+    dataDir: str('DATA_DIR', fileURLToPath(new URL('../data', import.meta.url))),
+    packageName: str('ANDROID_PACKAGE', 'com.astrovno.driveguard'),
+
+    // Temporary (mobile) cameras.
+    cameraTtlMs: num('CAMERA_TTL_MS', 6 * 3600_000),
+    cameraMaxLifetimeMs: num('CAMERA_MAX_LIFETIME_MS', 24 * 3600_000),
+    // A camera is shown to everybody once this many distinct trusted devices confirmed it
+    // (the reporter counts as the first confirmation).
+    minConfirmations: num('MIN_CONFIRMATIONS', 2),
+    // "No camera here" votes needed to remove a camera (and they must outnumber confirmations).
+    minDenials: num('MIN_DENIALS', 2),
+    // A device's votes count only after it has existed this long (slows down throw-away devices).
+    minDeviceAgeMs: num('MIN_DEVICE_AGE_MS', 30 * 60_000),
+    // The reporting phone must be this close to the point it reports / votes on.
+    reportMaxDistanceM: num('REPORT_MAX_DISTANCE_M', 1000),
+    voteMaxDistanceM: num('VOTE_MAX_DISTANCE_M', 2000),
+    // Reports closer than this to an existing camera are merged into it as a confirmation.
+    mergeDistanceM: num('MERGE_DISTANCE_M', 60),
+    pendingRadiusM: num('PENDING_RADIUS_M', 5000),
+    // At most this many unconfirmed cameras may be created within ~5 km per hour (flood guard).
+    maxUnverifiedPerAreaHour: num('MAX_UNVERIFIED_PER_AREA_HOUR', 20),
+
+    // Reputation: confirmed reports raise the score, removed ones lower it.
+    scoreTrusted: num('SCORE_MIN_COUNTED', -2), // votes of devices below this are ignored
+    scoreBan: num('SCORE_BAN', -6),             // at or below this the device is silently ignored
+
+    // Request signing.
+    clockSkewMs: num('CLOCK_SKEW_MS', 5 * 60_000),
+    maxBodyBytes: num('MAX_BODY_BYTES', 4096),
+
+    // Play Integrity: off | prefer | strict.
+    //  off    - not checked.
+    //  prefer - devices without a valid verdict may use the API, but only verified devices
+    //           count towards making a camera public.
+    //  strict - registration requires a valid verdict.
+    integrityMode: str('INTEGRITY_MODE', 'off'),
+    googleCredentials: str('GOOGLE_APPLICATION_CREDENTIALS', ''),
+    // Accept builds that were not installed from Google Play (UNRECOGNIZED_VERSION).
+    integrityAllowSideload: str('INTEGRITY_ALLOW_SIDELOAD', '1') === '1',
+    // MEETS_DEVICE_INTEGRITY by default; set to MEETS_BASIC_INTEGRITY to be more lenient.
+    integrityDeviceVerdict: str('INTEGRITY_DEVICE_VERDICT', 'MEETS_DEVICE_INTEGRITY'),
+
+    // Rate limits: [count, windowMs].
+    limits: {
+      ipAll: [num('RL_IP_PER_MIN', 120), 60_000],
+      registerIpHour: [num('RL_REGISTER_IP_HOUR', 5), 3600_000],
+      registerIpDay: [num('RL_REGISTER_IP_DAY', 20), 86400_000],
+      reportDeviceHour: [num('RL_REPORT_DEVICE_HOUR', 10), 3600_000],
+      reportDeviceDay: [num('RL_REPORT_DEVICE_DAY', 40), 86400_000],
+      reportIpHour: [num('RL_REPORT_IP_HOUR', 30), 3600_000],
+      voteDeviceHour: [num('RL_VOTE_DEVICE_HOUR', 60), 3600_000],
+      voteIpHour: [num('RL_VOTE_IP_HOUR', 300), 3600_000],
+      pendingDeviceHour: [num('RL_PENDING_DEVICE_HOUR', 120), 3600_000],
+      syncIpMin: [num('RL_SYNC_IP_MIN', 30), 60_000],
+    },
+    syncPageSize: num('SYNC_PAGE_SIZE', 500),
+    ...overrides,
+  };
+}

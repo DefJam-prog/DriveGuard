@@ -24,6 +24,8 @@ import javax.inject.Singleton
     private var ticker: Job? = null
     private var collector: Job? = null
     private var roadLookup: Job? = null
+    private var sharedCameraSync: Job? = null
+    private var sharedCameraSyncAt = 0L
     private var tripId: Long? = null
     private var previous: Fix? = null
     private var startedElapsed = 0L
@@ -101,6 +103,7 @@ import javax.inject.Singleton
         startedElapsed = SystemClock.elapsedRealtime(); previous = null; trackAt = 0
         cameraAlertsReported.clear()
         cameraDistanceSamples.clear()
+        sharedCameraSyncAt = 0L
         roadLookup?.cancel(); roadLookup = null
         if (!demo) roadData.reset()
         mutable.value = if(demo) FakeRepository.trip.copy(startedAt = now, elapsedSeconds = 0, distanceMeters = 0.0) else TripDashboardUiState(active = true, startedAt = now, quality = LocationQualityUiModel(GpsStatus.SEARCHING))
@@ -144,6 +147,15 @@ import javax.inject.Singleton
         mutable.update { it.copy(speedMps = fix.speedMps, maxSpeedMps = maxOf(it.maxSpeedMps, fix.speedMps ?: 0f), location = fix,
             distanceMeters = it.distanceMeters + delta, quality = LocationQualityUiModel(GpsStatus.AVAILABLE, fix.accuracy)) }
         updateLocalWarnings(fix)
+        // Shared temporary cameras: at trip start and then every few minutes.
+        val wallNow = System.currentTimeMillis()
+        if (settings.value.cameraSync && sharedCameraSync?.isActive != true && wallNow - sharedCameraSyncAt >= SHARED_CAMERA_SYNC_INTERVAL_MS) {
+            sharedCameraSyncAt = wallNow
+            sharedCameraSync = scope.launch {
+                runCatching { cameraRepository.syncShared(fix.latitude, fix.longitude) }
+                    .onFailure { android.util.Log.w("DriveGuard", "Shared camera sync failed", it) }
+            }
+        }
         if (settings.value.roadDataConsent && roadLookup?.isActive != true) {
             roadLookup = scope.launch {
                 val snapshot = runCatching { roadData.lookup(fix) }.getOrNull()
@@ -222,7 +234,11 @@ import javax.inject.Singleton
             }
             cameraEvents += RoadEventUiModel(
                 id = "camera-${camera.id}", type = EventType.CAMERA,
-                title = L10n.text(if (kind == CameraKind.FIXED) "Стационарная камера" else "Мобильная камера"),
+                title = L10n.text(when {
+                    kind == CameraKind.FIXED -> "Стационарная камера"
+                    !camera.verified -> "Мобильная камера (не подтверждена)"
+                    else -> "Мобильная камера"
+                }),
                 meters = distance, source = L10n.text("Локальная база"), updatedAt = now,
                 latitude = camera.latitude, longitude = camera.longitude,
                 details = L10n.text("Направление контроля: {0}", camera.directionDegrees?.let(::directionText) ?: L10n.text("оба направления")),
@@ -313,7 +329,8 @@ import javax.inject.Singleton
 
     fun confirmCameraPresence(id: Long, present: Boolean) {
         scope.launch {
-            runCatching { cameraRepository.confirmMobile(id, present) }
+            val shareFrom = state.value.location?.takeIf { settings.value.cameraSync }?.let { it.latitude to it.longitude }
+            runCatching { cameraRepository.confirmMobile(id, present, shareFrom) }
                 .onFailure { error(L10n.text("Не удалось обновить мобильную камеру")) }
             cameraAlertsReported.add(id)
             if (!present) {
@@ -349,6 +366,7 @@ import javax.inject.Singleton
 
 private const val CAMERA_ALERT_RADIUS_M = 1_000f
 private const val CAMERA_REARM_DISTANCE_M = 2_000f
+private const val SHARED_CAMERA_SYNC_INTERVAL_MS = 3 * 60_000L
 private const val CAMERA_DIRECTION_TOLERANCE_DEGREES = 65f
 private const val CAMERA_AHEAD_ANGLE_DEGREES = 105f
 private const val CAMERA_PASS_CLEARANCE_M = 20f

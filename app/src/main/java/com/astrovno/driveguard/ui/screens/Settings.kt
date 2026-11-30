@@ -101,6 +101,7 @@ private fun Modifier.semanticsLabel(title: String): Modifier = this.then(Modifie
                 SettingsSwitchRow(L10n.text("Ночной стиль карты"), s.mapNightMode, L10n.text("Затемнённая малонасыщенная подложка для тёмного времени суток")) { bool("mapNightMode", it) }
                 SettingsSwitchRow(L10n.text("Загружать карту из интернета"), s.mapConsent, L10n.text("OpenStreetMap получает IP и область карты")) { bool("mapConsent", it) }
                 SettingsSwitchRow(L10n.text("Запрашивать дорожные данные OSM"), s.roadDataConsent, L10n.text("При поездке GPS-область передаётся для дорожных событий. Знаки ограничений грузовика загружаются вместе с приложением и работают локально.")) { bool("roadDataConsent", it) }
+                SettingsSwitchRow(L10n.text("Обмен мобильными камерами"), s.cameraSync, L10n.text("Без аккаунта. Отмеченные в поездке мобильные камеры и ответы «есть / нет» отправляются на сервер DriveGuard вместе с координатами. Камеры других водителей загружаются для района поездки и показываются после подтверждения несколькими устройствами.")) { bool("cameraSync", it) }
                 SettingsRow(L10n.text("Офлайн-карты"), L10n.text("Нет подключённого поставщика"), Icons.Outlined.Download) { navigate("offline") }
                 SettingsRow(L10n.text("Дорожные объекты"), L10n.text("Настроить разрешённые категории")) { navigate("events") }
             }

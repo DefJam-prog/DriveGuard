@@ -1,0 +1,235 @@
+package com.astrovno.driveguard.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import com.astrovno.driveguard.BuildConfig
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.resume
+
+/**
+ * Anonymous device identity: an EC P-256 key pair that never leaves the Android Keystore.
+ * The device id is derived from the public key, so no account or personal data is involved.
+ */
+@Singleton class DeviceIdentity @Inject constructor() {
+    private val keyStore by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
+
+    private fun privateKey(): PrivateKey {
+        (keyStore.getKey(ALIAS, null) as? PrivateKey)?.let { return it }
+        val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+        generator.initialize(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .build()
+        )
+        return generator.generateKeyPair().private
+    }
+
+    /** X.509 SubjectPublicKeyInfo DER of the device key. */
+    val publicKeyDer: ByteArray by lazy { privateKey(); keyStore.getCertificate(ALIAS).publicKey.encoded }
+    val deviceId: String by lazy { CameraSyncProtocol.deviceId(publicKeyDer) }
+
+    fun sign(message: ByteArray): String = Signature.getInstance("SHA256withECDSA").run {
+        initSign(privateKey())
+        update(message)
+        Base64.encodeToString(sign(), Base64.NO_WRAP)
+    }
+
+    private companion object { const val ALIAS = "driveguard_camera_sync" }
+}
+
+/** Pure helpers shared with unit tests; must match server/src/auth.js. */
+object CameraSyncProtocol {
+    fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+    fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
+    fun deviceId(spki: ByteArray) = hex(sha256(spki)).take(32)
+    fun canonical(method: String, pathWithQuery: String, timestamp: Long, nonce: String, body: ByteArray) =
+        "${method.uppercase()}\n$pathWithQuery\n$timestamp\n$nonce\n${hex(sha256(body))}"
+
+    /** Coarse sync area (whole degrees) so that many devices share one cacheable query. */
+    fun syncArea(latitude: Double, longitude: Double): SyncArea {
+        val south = kotlin.math.floor(latitude - 1.0).coerceAtLeast(-90.0)
+        val north = kotlin.math.ceil(latitude + 1.0).coerceAtMost(90.0)
+        val west = kotlin.math.floor(longitude - 2.0).coerceAtLeast(-180.0)
+        val east = kotlin.math.ceil(longitude + 2.0).coerceAtMost(180.0)
+        return SyncArea(south.toInt(), west.toInt(), north.toInt(), east.toInt())
+    }
+    data class SyncArea(val south: Int, val west: Int, val north: Int, val east: Int) {
+        val key get() = "$south,$west,$north,$east"
+    }
+}
+
+data class RemoteCamera(
+    val id: String, val latitude: Double, val longitude: Double, val directionDegrees: Int?, val speedLimitKmh: Int?,
+    val createdAt: Long, val expiresAt: Long, val verified: Boolean, val deleted: Boolean
+) {
+    companion object {
+        fun from(json: JSONObject) = RemoteCamera(
+            id = json.getString("id"),
+            latitude = json.getDouble("lat"), longitude = json.getDouble("lon"),
+            directionDegrees = if (json.isNull("direction")) null else json.optInt("direction"),
+            speedLimitKmh = if (json.isNull("speedLimit")) null else json.optInt("speedLimit"),
+            createdAt = json.optLong("createdAt"), expiresAt = json.optLong("expiresAt"),
+            verified = json.optBoolean("verified"), deleted = json.optBoolean("deleted")
+        )
+    }
+}
+
+class CameraSyncException(val status: Int, val code: String) : Exception("Camera sync HTTP $status $code")
+
+/** HTTP client for the DriveGuard camera server. Every write is signed with [DeviceIdentity]. */
+@Singleton class CameraSyncClient @Inject constructor(
+    private val identity: DeviceIdentity,
+    @ApplicationContext private val context: Context
+) {
+    private val prefs = context.getSharedPreferences("camera_sync", Context.MODE_PRIVATE)
+    private val registerLock = Mutex()
+    private val random = SecureRandom()
+    private val json = "application/json".toMediaType()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+    private val baseUrl = BuildConfig.CAMERA_SYNC_URL.trimEnd('/')
+
+    /** Server clock minus device clock, learned from responses, so signatures survive a wrong phone clock. */
+    private var clockOffsetMs: Long
+        get() = prefs.getLong("clock_offset", 0L)
+        set(value) { prefs.edit().putLong("clock_offset", value).apply() }
+
+    suspend fun report(latitude: Double, longitude: Double, directionDegrees: Int?, speedLimitKmh: Int?,
+                       reporterLat: Double, reporterLon: Double): RemoteCamera {
+        val body = JSONObject().put("lat", latitude).put("lon", longitude).put("type", "MOBILE")
+            .put("direction", directionDegrees ?: JSONObject.NULL).put("speedLimit", speedLimitKmh ?: JSONObject.NULL)
+            .put("reporterLat", reporterLat).put("reporterLon", reporterLon)
+        return RemoteCamera.from(signed("POST", "/v1/cameras", body).getJSONObject("camera"))
+    }
+
+    suspend fun vote(remoteId: String, present: Boolean, reporterLat: Double, reporterLon: Double): RemoteCamera? {
+        val body = JSONObject().put("present", present).put("reporterLat", reporterLat).put("reporterLon", reporterLon)
+        return signed("POST", "/v1/cameras/$remoteId/votes", body).optJSONObject("camera")?.let(RemoteCamera::from)
+    }
+
+    /** Unconfirmed cameras near the driver, so they can be confirmed or rejected. */
+    suspend fun pending(latitude: Double, longitude: Double): List<RemoteCamera> {
+        val path = "/v1/cameras/pending?lat=${"%.5f".format(java.util.Locale.US, latitude)}&lon=${"%.5f".format(java.util.Locale.US, longitude)}"
+        return signed("GET", path, null).getJSONArray("cameras").let { a -> (0 until a.length()).map { RemoteCamera.from(a.getJSONObject(it)) } }
+    }
+
+    data class Page(val cameras: List<RemoteCamera>, val cursor: Long, val more: Boolean)
+
+    /** Public change feed of confirmed cameras (and deletions) in [area] after [since]. */
+    suspend fun changes(since: Long, area: CameraSyncProtocol.SyncArea): Page = withContext(Dispatchers.IO) {
+        val url = "$baseUrl/v1/cameras?since=$since&south=${area.south}&west=${area.west}&north=${area.north}&east=${area.east}"
+        http.newCall(Request.Builder().url(url).header("User-Agent", USER_AGENT).get().build()).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw CameraSyncException(response.code, runCatching { JSONObject(text).optString("error") }.getOrDefault(""))
+            val root = JSONObject(text)
+            val array = root.getJSONArray("cameras")
+            Page((0 until array.length()).map { RemoteCamera.from(array.getJSONObject(it)) }, root.getLong("cursor"), root.optBoolean("more"))
+        }
+    }
+
+    private suspend fun ensureRegistered() = registerLock.withLock {
+        if (prefs.getString("registered_id", null) == identity.deviceId) return@withLock
+        val body = JSONObject().put("publicKey", Base64.encodeToString(identity.publicKeyDer, Base64.NO_WRAP))
+        integrityToken()?.let { body.put("integrityToken", it) }
+        send("POST", "/v1/devices", body.toString().toByteArray())
+        prefs.edit().putString("registered_id", identity.deviceId).apply()
+    }
+
+    /** Play Integrity token bound to this device key; null when not configured or unavailable. */
+    private suspend fun integrityToken(): String? {
+        val project = BuildConfig.PLAY_INTEGRITY_PROJECT_NUMBER
+        if (project == 0L) return null
+        val nonce = Base64.encodeToString(CameraSyncProtocol.sha256(identity.publicKeyDer), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        return runCatching {
+            suspendCancellableCoroutine<String?> { cont ->
+                com.google.android.play.core.integrity.IntegrityManagerFactory.create(context)
+                    .requestIntegrityToken(
+                        com.google.android.play.core.integrity.IntegrityTokenRequest.builder()
+                            .setNonce(nonce).setCloudProjectNumber(project).build()
+                    )
+                    .addOnSuccessListener { cont.resume(it.token()) }
+                    .addOnFailureListener { cont.resume(null) }
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun signed(method: String, path: String, body: JSONObject?): JSONObject {
+        ensureRegistered()
+        val bytes = body?.toString()?.toByteArray() ?: ByteArray(0)
+        return try {
+            send(method, path, bytes)
+        } catch (e: CameraSyncException) {
+            when (e.code) {
+                // The server forgot us (or the key changed): register again once.
+                "unregistered" -> { prefs.edit().remove("registered_id").apply(); ensureRegistered(); send(method, path, bytes) }
+                "clock_skew" -> send(method, path, bytes)
+                else -> throw e
+            }
+        }
+    }
+
+    private suspend fun send(method: String, path: String, body: ByteArray): JSONObject = withContext(Dispatchers.IO) {
+        val timestamp = System.currentTimeMillis() + clockOffsetMs
+        val nonce = ByteArray(16).also(random::nextBytes).let(CameraSyncProtocol::hex)
+        val signature = identity.sign(CameraSyncProtocol.canonical(method, path, timestamp, nonce, body).toByteArray())
+        val builder = Request.Builder().url(baseUrl + path)
+            .header("User-Agent", USER_AGENT)
+            .header("X-DG-Device", identity.deviceId)
+            .header("X-DG-Time", timestamp.toString())
+            .header("X-DG-Nonce", nonce)
+            .header("X-DG-Signature", signature)
+        if (method == "GET") builder.get() else builder.method(method, body.toRequestBody(json))
+        http.newCall(builder.build()).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            val root = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
+            if (root.has("serverTime")) clockOffsetMs = root.getLong("serverTime") - System.currentTimeMillis()
+            if (!response.isSuccessful) throw CameraSyncException(response.code, root.optString("error"))
+            root
+        }
+    }
+
+    /** Shared cameras the driver said are not there; they are not downloaded again for a day. */
+    fun dismiss(remoteId: String) {
+        val now = System.currentTimeMillis()
+        val kept = dismissedEntries(now).plus("$remoteId|$now").toSet()
+        prefs.edit().putStringSet("dismissed", kept).apply()
+    }
+    fun isDismissed(remoteId: String) = dismissedEntries(System.currentTimeMillis()).any { it.substringBefore('|') == remoteId }
+    private fun dismissedEntries(now: Long) = prefs.getStringSet("dismissed", emptySet()).orEmpty()
+        .filter { (it.substringAfter('|').toLongOrNull() ?: 0L) > now - 24 * 3600_000L }
+
+    var cursorArea: String?
+        get() = prefs.getString("cursor_area", null)
+        set(value) { prefs.edit().putString("cursor_area", value).apply() }
+    var cursor: Long
+        get() = prefs.getLong("cursor", 0L)
+        set(value) { prefs.edit().putLong("cursor", value).apply() }
+
+    private companion object { const val USER_AGENT = "DriveGuard/1.0 (camera sync)" }
+}

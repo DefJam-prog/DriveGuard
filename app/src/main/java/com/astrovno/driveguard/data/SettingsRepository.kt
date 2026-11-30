@@ -27,6 +27,7 @@ private val Context.preferences by preferencesDataStore("driveguard_settings")
             overlayOpacity = (p[floatPreferencesKey("overlayOpacity")] ?: .95f).coerceIn(.35f, 1f), overlayLimit = b("overlayLimit", true),
             overlayEvents = b("overlayEvents", true), overlayX = i("overlayX", 24), overlayY = i("overlayY", 100), language = s("language", "ru"),
             mapConsent = b("mapConsent", false), mapNightMode = b("mapNightMode", false), roadDataConsent = b("roadDataConsent", false),
+            cameraSync = b("cameraSync", false),
             autoStartOnLaunch = b("autoStartOnLaunch", true), gpsReadyChime = b("gpsReadyChime", true),
             germanyMode = b("germanyMode", true),
             truckHeightM = StandardTruckProfile.HEIGHT_M,

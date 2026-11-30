@@ -1,0 +1,200 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import { openDatabase } from '../src/db.js';
+import { canonicalString, deviceIdFor } from '../src/auth.js';
+import { checkVerdict } from '../src/integrity.js';
+
+const MIN = 60_000;
+
+async function setup(overrides = {}) {
+  let clock = Date.UTC(2026, 10, 30, 12);
+  const config = loadConfig({ dataDir: ':memory:', ...overrides });
+  const db = openDatabase(':memory:');
+  const app = createApp({ db, config, now: () => clock, log: { warn() {}, error() {} } });
+  const server = createServer((req, res) => app.handle(req, res));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let ipCounter = 1;
+  return {
+    app, config, base,
+    advance: (ms) => { clock += ms; },
+    now: () => clock,
+    close: () => new Promise((r) => server.close(r)),
+    freshIp: () => `10.0.${Math.floor(ipCounter / 250)}.${(ipCounter++ % 250) + 1}`,
+    async device(ip) {
+      const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const der = publicKey.export({ format: 'der', type: 'spki' });
+      const d = { id: deviceIdFor(der), der, privateKey, ip: ip ?? this.freshIp() };
+      d.call = (method, path, body) => this.signed(d, method, path, body);
+      const res = await d.call('POST', '/v1/devices', { publicKey: der.toString('base64') });
+      assert.equal(res.status, 201);
+      return d;
+    },
+    async signed(d, method, path, body, { nonce = randomBytes(16).toString('hex'), time = clock } = {}) {
+      const raw = body === undefined ? '' : JSON.stringify(body);
+      const message = canonicalString(method, path, String(time), nonce, Buffer.from(raw));
+      const signature = sign('sha256', Buffer.from(message), { key: d.privateKey, dsaEncoding: 'der' }).toString('base64');
+      const res = await fetch(base + path, {
+        method,
+        headers: {
+          'content-type': 'application/json', 'x-real-ip': d.ip, 'x-dg-device': d.id, 'x-dg-time': String(time),
+          'x-dg-nonce': nonce, 'x-dg-signature': signature,
+        },
+        body: method === 'GET' ? undefined : raw,
+      });
+      return { status: res.status, json: await res.json() };
+    },
+  };
+}
+
+const spot = { lat: 52.52, lon: 13.405 };
+const report = (extra = {}) => ({ ...spot, type: 'MOBILE', direction: 90, speedLimit: 50, reporterLat: 52.5205, reporterLon: 13.405, ...extra });
+
+test('report needs a second device before it is public, then syncs', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const b = await t.device();
+    t.advance(31 * MIN);
+    const created = await a.call('POST', '/v1/cameras', report());
+    assert.equal(created.status, 201);
+    assert.equal(created.json.camera.verified, false);
+
+    let feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
+    assert.equal(feed.cameras.length, 0, 'unconfirmed camera must not be public');
+
+    const pending = await b.call('GET', `/v1/cameras/pending?lat=${spot.lat}&lon=${spot.lon}`);
+    assert.equal(pending.json.cameras.length, 1);
+
+    const vote = await b.call('POST', `/v1/cameras/${created.json.camera.id}/votes`, { present: true, reporterLat: spot.lat, reporterLon: spot.lon });
+    assert.equal(vote.status, 200);
+    assert.equal(vote.json.camera.verified, true);
+
+    feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
+    assert.equal(feed.cameras.length, 1);
+    const cursor = feed.cursor;
+    feed = await (await fetch(`${t.base}/v1/cameras?since=${cursor}`)).json();
+    assert.equal(feed.cameras.length, 0);
+
+    // Expiry produces a tombstone for clients that already have it.
+    t.advance(7 * 60 * MIN);
+    t.app.store.maintain();
+    feed = await (await fetch(`${t.base}/v1/cameras?since=${cursor}`)).json();
+    assert.equal(feed.cameras.length, 1);
+    assert.equal(feed.cameras[0].deleted, true);
+  } finally { await t.close(); }
+});
+
+test('young devices do not count as confirmations', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    const created = await a.call('POST', '/v1/cameras', report());
+    const fresh = await t.device();
+    const vote = await fresh.call('POST', `/v1/cameras/${created.json.camera.id}/votes`, { present: true, reporterLat: spot.lat, reporterLon: spot.lon });
+    assert.equal(vote.json.camera.verified, false);
+  } finally { await t.close(); }
+});
+
+test('nearby duplicate report merges into the existing camera', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const b = await t.device();
+    t.advance(31 * MIN);
+    const first = await a.call('POST', '/v1/cameras', report());
+    const second = await b.call('POST', '/v1/cameras', report({ lat: spot.lat + 0.0002 }));
+    assert.equal(second.json.status, 'merged');
+    assert.equal(second.json.camera.id, first.json.camera.id);
+    assert.equal(second.json.camera.verified, true);
+  } finally { await t.close(); }
+});
+
+test('denials remove a camera and penalise the reporter', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const voters = [await t.device(), await t.device()];
+    t.advance(31 * MIN);
+    const created = await a.call('POST', '/v1/cameras', report());
+    for (const v of voters) await v.call('POST', `/v1/cameras/${created.json.camera.id}/votes`, { present: false, reporterLat: spot.lat, reporterLon: spot.lon });
+    assert.equal(t.app.store.camera(created.json.camera.id).deleted, 1);
+    assert.equal(t.app.store.device(a.id).score, -2);
+  } finally { await t.close(); }
+});
+
+test('rejects far-away reporter, bad input, replay, tampering and clock skew', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    assert.equal((await a.call('POST', '/v1/cameras', report({ reporterLat: 52.6 }))).json.error, 'too_far');
+    assert.equal((await a.call('POST', '/v1/cameras', report({ lat: 123 }))).json.error, 'bad_coordinates');
+    assert.equal((await a.call('POST', '/v1/cameras', report({ type: 'FIXED' }))).json.error, 'bad_type');
+    assert.equal((await a.call('POST', '/v1/cameras', report({ speedLimit: 999 }))).json.error, 'bad_speed_limit');
+
+    const nonce = randomBytes(16).toString('hex');
+    assert.equal((await t.signed(a, 'POST', '/v1/cameras', report(), { nonce })).status, 201);
+    assert.equal((await t.signed(a, 'POST', '/v1/cameras', report(), { nonce })).json.error, 'replay');
+    assert.equal((await t.signed(a, 'POST', '/v1/cameras', report(), { time: t.now() - 10 * MIN })).json.error, 'clock_skew');
+
+    const other = await t.device();
+    const forged = await t.signed({ ...other, id: a.id }, 'POST', '/v1/cameras', report());
+    assert.equal(forged.json.error, 'bad_signature');
+
+    const big = await fetch(`${t.base}/v1/cameras`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: 'x'.repeat(10_000) });
+    assert.equal(big.status, 413);
+    const unsigned = await fetch(`${t.base}/v1/cameras`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(unsigned.status, 401);
+  } finally { await t.close(); }
+});
+
+test('per-device report limit and per-IP registration limit', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    let last;
+    for (let i = 0; i < 11; i++) last = await a.call('POST', '/v1/cameras', report({ lat: spot.lat + i * 0.001, reporterLat: spot.lat + i * 0.001 }));
+    assert.equal(last.status, 429);
+    assert.equal(last.json.error, 'rate_limited');
+
+    const ip = '192.0.2.1';
+    for (let i = 0; i < 5; i++) await t.device(ip);
+    await assert.rejects(t.device(ip));
+  } finally { await t.close(); }
+});
+
+test('banned devices are silently ignored', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.app.store.q.score.run(-10, a.id);
+    const res = await a.call('POST', '/v1/cameras', report());
+    assert.equal(res.status, 201);
+    t.advance(31 * MIN);
+    const b = await t.device();
+    const pending = await b.call('GET', `/v1/cameras/pending?lat=${spot.lat}&lon=${spot.lon}`);
+    assert.equal(pending.json.cameras.length, 0);
+  } finally { await t.close(); }
+});
+
+test('Play Integrity verdict checks', () => {
+  const config = { packageName: 'com.astrovno.driveguard', integrityAllowSideload: false, integrityDeviceVerdict: 'MEETS_DEVICE_INTEGRITY' };
+  const now = Date.now();
+  const good = {
+    requestDetails: { requestPackageName: 'com.astrovno.driveguard', nonce: 'n', timestampMillis: String(now) },
+    appIntegrity: { appRecognitionVerdict: 'PLAY_RECOGNIZED' },
+    deviceIntegrity: { deviceRecognitionVerdict: ['MEETS_DEVICE_INTEGRITY'] },
+  };
+  assert.equal(checkVerdict(good, 'n', config, now).ok, true);
+  assert.equal(checkVerdict(good, 'other', config, now).ok, false);
+  assert.equal(checkVerdict({ ...good, deviceIntegrity: { deviceRecognitionVerdict: [] } }, 'n', config, now).ok, false);
+  assert.equal(checkVerdict({ ...good, appIntegrity: { appRecognitionVerdict: 'UNRECOGNIZED_VERSION' } }, 'n', config, now).ok, false);
+  assert.equal(checkVerdict({ ...good, appIntegrity: { appRecognitionVerdict: 'UNRECOGNIZED_VERSION' } }, 'n', { ...config, integrityAllowSideload: true }, now).ok, true);
+});

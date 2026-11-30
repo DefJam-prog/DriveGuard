@@ -20,7 +20,7 @@ data class TripEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val sta
 data class TrackPoint(@PrimaryKey(autoGenerate = true) val id: Long = 0, val tripId: Long, val latitude: Double, val longitude: Double, val time: Long)
 @Entity(tableName = "events")
 data class EventEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val tripId: Long?, val title: String, val time: Long, val source: String, val details: String, val demo: Boolean = false)
-@Entity(tableName = "speed_cameras", indices = [Index("expiresAt"), Index(value = ["osmId"], unique = true), Index(value = ["latitude", "longitude"])])
+@Entity(tableName = "speed_cameras", indices = [Index("expiresAt"), Index(value = ["osmId"], unique = true), Index(value = ["latitude", "longitude"]), Index(value = ["remoteId"], unique = true)])
 data class SpeedCameraEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val latitude: Double,
@@ -36,7 +36,11 @@ data class SpeedCameraEntity(
     /** OpenStreetMap node id; null for user-added cameras. */
     val osmId: Long? = null,
     /** True for records imported from the bundled OSM GeoJSON snapshot. */
-    val bundledOsm: Boolean = false
+    val bundledOsm: Boolean = false,
+    /** Id on the DriveGuard camera server for shared temporary cameras; null for local-only ones. */
+    val remoteId: String? = null,
+    /** False for a shared camera that other drivers have not confirmed yet. */
+    val verified: Boolean = true
 )
 /** One grid square of cameras on a zoomed-out map. */
 data class CameraGridCell(val gy: Long, val gx: Long, val latitude: Double, val longitude: Double, val count: Int)
@@ -89,8 +93,8 @@ data class OsmTruckRestrictionEntity(
      * OSM cameras inside the bounding box (served by the latitude/longitude index) plus all
      * user-added cameras, which are few and stay visible wherever the user is.
      */
-    @Query("SELECT * FROM speed_cameras WHERE osmId IS NOT NULL AND latitude BETWEEN :south AND :north AND longitude BETWEEN :west AND :east " +
-        "UNION ALL SELECT * FROM speed_cameras WHERE osmId IS NULL")
+    @Query("SELECT * FROM speed_cameras WHERE (osmId IS NOT NULL OR remoteId IS NOT NULL) AND latitude BETWEEN :south AND :north AND longitude BETWEEN :west AND :east " +
+        "UNION ALL SELECT * FROM speed_cameras WHERE osmId IS NULL AND remoteId IS NULL")
     fun observeBounds(south: Double, west: Double, north: Double, east: Double): Flow<List<SpeedCameraEntity>>
     /** Number of active cameras in the whole database. */
     @Query("SELECT COUNT(*) FROM speed_cameras WHERE expiresAt IS NULL OR expiresAt > :now")
@@ -115,6 +119,13 @@ data class OsmTruckRestrictionEntity(
     @Query("UPDATE speed_cameras SET latitude = :latitude, longitude = :longitude WHERE id = :id") suspend fun move(id: Long, latitude: Double, longitude: Double): Int
     @Query("UPDATE speed_cameras SET type = :type, directionDegrees = :directionDegrees, speedLimitKmh = :speedLimitKmh, expiresAt = :expiresAt WHERE id = :id")
     suspend fun updateDetails(id: Long, type: String, directionDegrees: Int?, speedLimitKmh: Int?, expiresAt: Long?): Int
+    @Query("SELECT * FROM speed_cameras WHERE remoteId = :remoteId LIMIT 1") suspend fun findRemote(remoteId: String): SpeedCameraEntity?
+    @Query("UPDATE speed_cameras SET remoteId = :remoteId WHERE id = :id") suspend fun setRemoteId(id: Long, remoteId: String): Int
+    @Query("DELETE FROM speed_cameras WHERE remoteId = :remoteId") suspend fun deleteRemote(remoteId: String)
+    @Query("UPDATE speed_cameras SET latitude = :latitude, longitude = :longitude, directionDegrees = :directionDegrees, " +
+        "speedLimitKmh = :speedLimitKmh, expiresAt = :expiresAt, verified = :verified WHERE remoteId = :remoteId")
+    suspend fun updateRemote(remoteId: String, latitude: Double, longitude: Double, directionDegrees: Int?, speedLimitKmh: Int?, expiresAt: Long, verified: Boolean): Int
+    @Query("UPDATE speed_cameras SET verified = 1, expiresAt = MAX(COALESCE(expiresAt, 0), :expiresAt) WHERE id = :id") suspend fun markVerified(id: Long, expiresAt: Long)
 }
 @Dao interface TruckRestrictionDao {
     @Query("SELECT * FROM truck_restrictions ORDER BY createdAt DESC") fun observeAll(): Flow<List<TruckRestrictionEntity>>
@@ -132,7 +143,7 @@ data class OsmTruckRestrictionEntity(
     @Query("SELECT COUNT(*) FROM osm_truck_restrictions") suspend fun count(): Int
     @Query("DELETE FROM osm_truck_restrictions") suspend fun clearAll()
 }
-@Database(entities = [TripEntity::class, TrackPoint::class, EventEntity::class, SpeedCameraEntity::class, TruckRestrictionEntity::class, OsmTruckRestrictionEntity::class], version = 11, exportSchema = true)
+@Database(entities = [TripEntity::class, TrackPoint::class, EventEntity::class, SpeedCameraEntity::class, TruckRestrictionEntity::class, OsmTruckRestrictionEntity::class], version = 12, exportSchema = true)
 abstract class DriveGuardDatabase : RoomDatabase() { abstract fun trips(): TripDao; abstract fun cameras(): SpeedCameraDao; abstract fun truckRestrictions(): TruckRestrictionDao; abstract fun osmTruckRestrictions(): OsmTruckRestrictionDao }
 @Singleton class HistoryRepository @Inject constructor(val dao: TripDao) {
     val trips = dao.observeTrips()
@@ -345,6 +356,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
 
 @Singleton class SpeedCameraRepository @Inject constructor(
     private val dao: SpeedCameraDao,
+    private val sync: CameraSyncClient,
     @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: android.content.Context
 ) {
     /** Cameras within a square of ±[radiusMeters] around the point, plus user-added cameras. */
@@ -544,19 +556,82 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             else -> null
         }
     }
-    suspend fun add(latitude: Double, longitude: Double, type: String, directionDegrees: Int?, speedLimitKmh: Int?): Long {
+    /**
+     * Saves a camera locally. A mobile camera is also shared with other drivers when [shareFrom]
+     * (the phone's own position, which the server checks against the camera point) is given.
+     */
+    suspend fun add(latitude: Double, longitude: Double, type: String, directionDegrees: Int?, speedLimitKmh: Int?,
+                    shareFrom: Pair<Double, Double>? = null): Long {
         require(type == "FIXED" || type == "MOBILE")
         require(speedLimitKmh == null || speedLimitKmh in 10..200)
         val now = System.currentTimeMillis()
         dao.expire(now)
-        return dao.insert(SpeedCameraEntity(latitude = latitude, longitude = longitude, type = type,
+        val id = dao.insert(SpeedCameraEntity(latitude = latitude, longitude = longitude, type = type,
             directionDegrees = directionDegrees, createdAt = now, speedLimitKmh = speedLimitKmh,
             expiresAt = if (type == "MOBILE") now + MOBILE_TTL_MS else null))
+        if (type == "MOBILE" && shareFrom != null) cleanupScope.launch {
+            runCatching {
+                val remote = sync.report(latitude, longitude, directionDegrees, speedLimitKmh, shareFrom.first, shareFrom.second)
+                // The server may merge the report into a camera we already have from sync.
+                if (dao.findRemote(remote.id) != null) dao.delete(id) else dao.setRemoteId(id, remote.id)
+            }.onFailure { android.util.Log.w("DriveGuard", "Camera report not shared", it) }
+        }
+        return id
     }
-    suspend fun confirmMobile(id: Long, present: Boolean) {
+    suspend fun confirmMobile(id: Long, present: Boolean, shareFrom: Pair<Double, Double>? = null) {
         val camera = dao.find(id) ?: return
         if (camera.type != "MOBILE") return
-        if (!present) dao.delete(id) else dao.confirm(id, System.currentTimeMillis() + MOBILE_TTL_MS)
+        val remoteId = camera.remoteId
+        if (remoteId != null && shareFrom != null) cleanupScope.launch {
+            runCatching {
+                val remote = sync.vote(remoteId, present, shareFrom.first, shareFrom.second)
+                if (present && remote != null && !remote.deleted) dao.updateRemote(remote.id, remote.latitude, remote.longitude,
+                    remote.directionDegrees, remote.speedLimitKmh, remote.expiresAt, true)
+            }.onFailure { android.util.Log.w("DriveGuard", "Camera vote not shared", it) }
+        }
+        if (!present) { remoteId?.let(sync::dismiss); dao.delete(id) } else dao.markVerified(id, System.currentTimeMillis() + MOBILE_TTL_MS)
+    }
+
+    private val syncLock = kotlinx.coroutines.sync.Mutex()
+    /**
+     * Pulls shared temporary cameras: the confirmed ones of the surrounding region (incremental,
+     * by cursor) and the unconfirmed ones close to the driver so they can be confirmed.
+     */
+    suspend fun syncShared(latitude: Double, longitude: Double) = withContext(Dispatchers.IO) {
+        if (!syncLock.tryLock()) return@withContext
+        try {
+            val area = CameraSyncProtocol.syncArea(latitude, longitude)
+            // A new region starts from scratch: older cameras there were never downloaded.
+            var since = if (sync.cursorArea == area.key) sync.cursor else 0L
+            for (page in 0 until 5) {
+                val result = sync.changes(since, area)
+                result.cameras.forEach { applyRemote(it, verified = true) }
+                since = result.cursor
+                sync.cursorArea = area.key
+                sync.cursor = since
+                if (!result.more) break
+            }
+            sync.pending(latitude, longitude).forEach { applyRemote(it, verified = false) }
+        } finally { syncLock.unlock() }
+    }
+
+    private suspend fun applyRemote(remote: RemoteCamera, verified: Boolean) {
+        val now = System.currentTimeMillis()
+        if (remote.deleted || remote.expiresAt <= now) { dao.deleteRemote(remote.id); return }
+        if (sync.isDismissed(remote.id)) return
+        if (!remote.latitude.isFinite() || remote.latitude !in -90.0..90.0 || remote.longitude !in -180.0..180.0) return
+        val direction = remote.directionDegrees?.takeIf { it in 0..359 }
+        val speed = remote.speedLimitKmh?.takeIf { it in 10..200 }
+        val existing = dao.findRemote(remote.id)
+        if (existing != null) {
+            // Never downgrade a camera we already know to be confirmed.
+            dao.updateRemote(remote.id, remote.latitude, remote.longitude, direction, speed, remote.expiresAt,
+                verified || remote.verified || existing.verified)
+        } else {
+            dao.insertOsm(listOf(SpeedCameraEntity(latitude = remote.latitude, longitude = remote.longitude, type = "MOBILE",
+                directionDegrees = direction, createdAt = remote.createdAt, expiresAt = remote.expiresAt,
+                speedLimitKmh = speed, remoteId = remote.id, verified = verified || remote.verified)))
+        }
     }
     suspend fun delete(id: Long) = dao.delete(id)
     suspend fun move(id: Long, latitude: Double, longitude: Double) {
