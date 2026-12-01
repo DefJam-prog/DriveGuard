@@ -12,6 +12,7 @@ import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.astrovno.driveguard.MainActivity
+import com.astrovno.driveguard.R
 import com.astrovno.driveguard.domain.*
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -37,8 +38,23 @@ import java.util.Locale
     override fun onCreate() {
         super.onCreate()
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("trip", L10n.text("Активная поездка"), NotificationManager.IMPORTANCE_LOW).apply { description = L10n.text("Фоновое измерение скорости GPS") })
+        // The old "trip" channel was IMPORTANCE_LOW: phones put it in the collapsed "silent" section,
+        // where the End trip button is hidden. A channel's importance cannot be raised after creation,
+        // so a new channel is used: default importance (shown expanded with its buttons) but silent.
+        runCatching { nm.deleteNotificationChannel("trip") }
+        nm.createNotificationChannel(NotificationChannel(TRIP_CHANNEL, L10n.text("Активная поездка"), NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = L10n.text("Фоновое измерение скорости GPS")
+            setSound(null, null); enableVibration(false); enableLights(false); setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        })
         voice = TextToSpeech(this) { voiceReady = it == TextToSpeech.SUCCESS }
+        // Fallback for phones that let the user swipe the notification away without calling the
+        // delete intent: while a trip is active, put the notification back if it is missing.
+        scope.launch { while (isActive) {
+            delay(NOTIFICATION_WATCHDOG_MS)
+            if (!stopping && session.state.value.active &&
+                runCatching { nm.activeNotifications.none { it.id == NOTIFICATION_ID } }.getOrDefault(false)) reshowNotification(nm)
+        } }
         scope.launch { combine(session.state, session.settings) { trip, prefs -> trip to prefs }.collect { (trip,prefs) ->
             if (!trip.active) {
                 gpsReadyAnnounced = false
@@ -113,7 +129,11 @@ import java.util.Locale
         lastNotificationHeader = header
         lastNotificationContent = text.second
         lastNotificationAt = now
-        nm.notify(1001, notification(trip))
+        nm.notify(NOTIFICATION_ID, notification(trip))
+    }
+    private fun reshowNotification(nm: NotificationManager) {
+        lastNotificationHeader = null; lastNotificationContent = null
+        nm.notify(NOTIFICATION_ID, notification(session.state.value))
     }
     private fun notificationText(trip: TripDashboardUiState): Pair<String, String> {
         val promptId = trip.cameraPromptId
@@ -127,20 +147,29 @@ import java.util.Locale
         return title to content
     }
     private fun notification(trip: TripDashboardUiState): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this,MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stop = PendingIntent.getService(this,1,Intent(this,TripTrackingService::class.java).setAction("STOP"),PendingIntent.FLAG_IMMUTABLE)
+        val openIntent = Intent(this,MainActivity::class.java).setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        val open = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val stop = PendingIntent.getService(this,1,Intent(this,TripTrackingService::class.java).setAction(ACTION_STOP_AND_EXIT),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        // Android 14+ lets the user swipe away even a foreground-service notification. The delete
+        // intent tells the service, which posts it again straight away.
+        val reshow = PendingIntent.getService(this,2,Intent(this,TripTrackingService::class.java).setAction(ACTION_RESHOW),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val promptId = trip.cameraPromptId
         val (title, content) = notificationText(trip)
-        val builder = NotificationCompat.Builder(this,"trip").setSmallIcon(com.astrovno.driveguard.R.drawable.ic_notification)
-            .setContentTitle(title).setContentText(content).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(0,L10n.text("Завершить поездку"),stop)
+        val builder = NotificationCompat.Builder(this,TRIP_CHANNEL).setSmallIcon(com.astrovno.driveguard.R.drawable.ic_notification)
+            .setContentTitle(title).setContentText(content).setContentIntent(open).setDeleteIntent(reshow)
+            .setOngoing(true).setAutoCancel(false).setOnlyAlertOnce(true).setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_NAVIGATION).setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(R.drawable.ic_notification,L10n.text("Завершить поездку"),stop)
         if (trip.active && trip.startedAt > 0L) builder.setShowWhen(true).setUsesChronometer(true).setWhen(trip.startedAt)
         if(promptId != null) {
             val yes = PendingIntent.getService(this, (promptId * 2).toInt(), Intent(this,TripTrackingService::class.java).setAction("CAMERA_YES:$promptId"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val no = PendingIntent.getService(this, (promptId * 2 + 1).toInt(), Intent(this,TripTrackingService::class.java).setAction("CAMERA_NO:$promptId"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             builder.addAction(0,L10n.text("Есть сейчас"),yes).addAction(0,L10n.text("Нет · удалить"),no)
         }
-        return builder.build()
+        return builder.build().apply { flags = flags or Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val cameraAction = intent?.action?.let { Regex("^CAMERA_(YES|NO):(\\d+)$").matchEntire(it) }
@@ -149,7 +178,17 @@ import java.util.Locale
             if(cameraId != null) session.confirmCameraPresence(cameraId, cameraAction.groupValues[1] == "YES")
             return START_NOT_STICKY
         }
+        if(intent?.action == ACTION_RESHOW) {
+            if(!stopping && session.state.value.active) reshowNotification(getSystemService(NotificationManager::class.java))
+            return START_NOT_STICKY
+        }
         if(intent?.action == "STOP") {
+            // End trip inside the app: save the trip and stop the service, the app stays open.
+            stopping = true; overlay.hide()
+            session.stop { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+            return START_NOT_STICKY
+        }
+        if(intent?.action == ACTION_STOP_AND_EXIT) {
             // "Завершить поездку" in the notification: save the trip, then close the whole app.
             stopping = true; overlay.hide()
             session.stop {
@@ -161,7 +200,7 @@ import java.util.Locale
             return START_NOT_STICKY
         }
         try {
-            ServiceCompat.startForeground(this,1001,notification(session.state.value), if(Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
+            ServiceCompat.startForeground(this,NOTIFICATION_ID,notification(session.state.value), if(Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
             session.start(intent?.getBooleanExtra("demo", false) == true)
             scope.launch { delay(1500); if(!session.state.value.active) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() } }
         } catch(e: RuntimeException) { session.error(L10n.text("Не удалось запустить GPS-службу: {0}", e.localizedMessage)); stopSelf() }
@@ -178,3 +217,8 @@ import java.util.Locale
 }
 
 private const val NOTIFICATION_MIN_INTERVAL_MS = 2_000L
+private const val NOTIFICATION_WATCHDOG_MS = 5_000L
+private const val NOTIFICATION_ID = 1001
+private const val TRIP_CHANNEL = "trip_active"
+private const val ACTION_RESHOW = "RESHOW_NOTIFICATION"
+private const val ACTION_STOP_AND_EXIT = "STOP_AND_EXIT"
