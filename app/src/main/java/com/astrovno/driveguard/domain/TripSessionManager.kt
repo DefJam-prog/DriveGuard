@@ -198,13 +198,16 @@ import javax.inject.Singleton
         val cameraEvents = mutableListOf<RoadEventUiModel>()
         if (cameraEnabled) for (camera in cameraRows.value) {
             val kind = runCatching { CameraKind.valueOf(camera.type) }.getOrDefault(CameraKind.FIXED)
+            // Shared fixed cameras and OSM cameras under review ask the driver once whether they exist.
+            val underReview = camera.remoteId != null && !camera.verified
+            val asks = kind == CameraKind.MOBILE || underReview
             val meters = FloatArray(3)
             Location.distanceBetween(fix.latitude, fix.longitude, camera.latitude, camera.longitude, meters)
             val distance = meters[0].toDouble()
             if (distance > CAMERA_REARM_DISTANCE_M) {
                 cameraAlertsReported.remove(camera.id)
                 cameraDistanceSamples.remove(camera.id)
-                if (promptId == camera.id && kind != CameraKind.MOBILE) promptId = null
+                if (promptId == camera.id && !asks) promptId = null
                 continue
             }
             val previousSample = cameraDistanceSamples[camera.id]
@@ -227,7 +230,7 @@ import javax.inject.Singleton
             if (distance > CAMERA_PASS_CLEARANCE_M &&
                 (bearingDifference == null || bearingDifference > CAMERA_AHEAD_ANGLE_DEGREES)) continue
             if (distance > CAMERA_ALERT_RADIUS_M || !directionMatches(camera.directionDegrees, fix.bearing)) continue
-            if (kind == CameraKind.FIXED) cameraAlertsReported.add(camera.id)
+            if (!asks) cameraAlertsReported.add(camera.id)
             else if (camera.id !in cameraAlertsReported && promptId == null) {
                 promptId = camera.id
                 cameraAlertsReported.add(camera.id)
@@ -235,6 +238,7 @@ import javax.inject.Singleton
             cameraEvents += RoadEventUiModel(
                 id = "camera-${camera.id}", type = EventType.CAMERA,
                 title = L10n.text(when {
+                    kind == CameraKind.FIXED && underReview -> "Стационарная камера (на проверке)"
                     kind == CameraKind.FIXED -> "Стационарная камера"
                     !camera.verified -> "Мобильная камера (не подтверждена)"
                     else -> "Мобильная камера"
@@ -330,7 +334,7 @@ import javax.inject.Singleton
     fun confirmCameraPresence(id: Long, present: Boolean) {
         scope.launch {
             val shareFrom = state.value.location?.takeIf { settings.value.cameraSync }?.let { it.latitude to it.longitude }
-            runCatching { cameraRepository.confirmMobile(id, present, shareFrom) }
+            runCatching { cameraRepository.confirmCamera(id, present, shareFrom) }
                 .onFailure { error(L10n.text("Не удалось обновить мобильную камеру")) }
             cameraAlertsReported.add(id)
             if (!present) {

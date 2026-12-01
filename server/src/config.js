@@ -28,6 +28,15 @@ export function loadConfig(overrides = {}) {
     minConfirmations: num('MIN_CONFIRMATIONS', 2),
     // "No camera here" votes needed to remove a camera (and they must outnumber confirmations).
     minDenials: num('MIN_DENIALS', 2),
+
+    // Fixed cameras: shown at once, permanent after this many confirmations by other devices.
+    fixedPermanentConfirmations: num('FIXED_PERMANENT_CONFIRMATIONS', 3),
+    // "Camera does not exist" answers that hide a fixed or OSM camera (and must outnumber "still there").
+    hideDenials: num('HIDE_DENIALS', 3),
+    // An unconfirmed fixed camera (or an unresolved "camera does not exist" report) lives this long.
+    fixedPendingTtlMs: num('FIXED_PENDING_TTL_MS', 30 * 86400_000),
+    // Whether a "camera does not exist" report counts as the reporter's first "gone" vote.
+    disputeCountsAsDenial: str('DISPUTE_COUNTS_AS_DENIAL', '1') === '1',
     // A device's votes count only after it has existed this long (slows down throw-away devices).
     minDeviceAgeMs: num('MIN_DEVICE_AGE_MS', 30 * 60_000),
     // The reporting phone must be this close to the point it reports / votes on.

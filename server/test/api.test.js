@@ -136,7 +136,7 @@ test('rejects far-away reporter, bad input, replay, tampering and clock skew', a
     const a = await t.device();
     assert.equal((await a.call('POST', '/v1/cameras', report({ reporterLat: 52.6 }))).json.error, 'too_far');
     assert.equal((await a.call('POST', '/v1/cameras', report({ lat: 123 }))).json.error, 'bad_coordinates');
-    assert.equal((await a.call('POST', '/v1/cameras', report({ type: 'FIXED' }))).json.error, 'bad_type');
+    assert.equal((await a.call('POST', '/v1/cameras', report({ type: 'OTHER' }))).json.error, 'bad_type');
     assert.equal((await a.call('POST', '/v1/cameras', report({ speedLimit: 999 }))).json.error, 'bad_speed_limit');
 
     const nonce = randomBytes(16).toString('hex');
@@ -197,4 +197,77 @@ test('Play Integrity verdict checks', () => {
   assert.equal(checkVerdict({ ...good, deviceIntegrity: { deviceRecognitionVerdict: [] } }, 'n', config, now).ok, false);
   assert.equal(checkVerdict({ ...good, appIntegrity: { appRecognitionVerdict: 'UNRECOGNIZED_VERSION' } }, 'n', config, now).ok, false);
   assert.equal(checkVerdict({ ...good, appIntegrity: { appRecognitionVerdict: 'UNRECOGNIZED_VERSION' } }, 'n', { ...config, integrityAllowSideload: true }, now).ok, true);
+});
+
+test('fixed camera is public at once, permanent after 3 confirmations, hidden by denials', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const others = [];
+    for (let i = 0; i < 5; i++) others.push(await t.device());
+    t.advance(31 * MIN);
+    const created = await a.call('POST', '/v1/cameras', report({ type: 'FIXED' }));
+    assert.equal(created.status, 201);
+    let feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
+    assert.equal(feed.cameras.length, 1, 'fixed camera is public before confirmation');
+    assert.equal(feed.cameras[0].permanent, false);
+    const id = created.json.camera.id;
+    const vote = (d, present) => d.call('POST', `/v1/cameras/${id}/votes`, { present, reporterLat: spot.lat, reporterLon: spot.lon });
+    await vote(others[0], true);
+    await vote(others[1], true);
+    let last = await vote(others[2], true);
+    assert.equal(last.json.camera.permanent, true);
+    assert.ok(last.json.camera.expiresAt > t.now() + 365 * 86400_000);
+    assert.equal((await t.app.store.device(a.id)).score, 1);
+    // Later reports that it is gone: 5 "no" against 4 "yes" hide it.
+    for (const d of [others[3], others[4]]) last = await vote(d, false);
+    assert.equal(last.json.camera.hidden, false, '2 no vs 4 yes keeps it');
+  } finally { await t.close(); }
+});
+
+test('unconfirmed fixed camera is hidden when three drivers say it is gone', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const b = await t.device();
+    const c = await t.device();
+    const e = await t.device();
+    t.advance(31 * MIN);
+    const created = await a.call('POST', '/v1/cameras', report({ type: 'FIXED' }));
+    const id = created.json.camera.id;
+    await e.call('POST', `/v1/cameras/${id}/votes`, { present: false, reporterLat: spot.lat, reporterLon: spot.lon });
+    await b.call('POST', `/v1/cameras/${id}/votes`, { present: false, reporterLat: spot.lat, reporterLon: spot.lon });
+    const last = await c.call('POST', `/v1/cameras/${id}/votes`, { present: false, reporterLat: spot.lat, reporterLon: spot.lon });
+    assert.equal(last.json.camera.hidden, true);
+    const feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
+    assert.equal(feed.cameras.length, 0, 'hidden camera is not sent to new clients');
+  } finally { await t.close(); }
+});
+
+test('"camera does not exist" report on an OSM camera hides it after three "gone"', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const b = await t.device();
+    const c = await t.device();
+    t.advance(31 * MIN);
+    const body = { osmId: 123456, lat: spot.lat, lon: spot.lon, reporterLat: spot.lat, reporterLon: spot.lon };
+    const opened = await a.call('POST', '/v1/disputes', body);
+    assert.equal(opened.status, 201);
+    assert.equal(opened.json.camera.osmId, 123456);
+    assert.equal(opened.json.camera.hidden, false);
+    let feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
+    assert.equal(feed.cameras.length, 1, 'review is published so other drivers get asked');
+    const joined = await b.call('POST', '/v1/disputes', body);
+    assert.equal(joined.json.status, 'joined');
+    assert.equal(joined.json.camera.id, opened.json.camera.id);
+    assert.equal(joined.json.camera.hidden, false, 'two reports are not enough');
+    const third = await c.call('POST', '/v1/disputes', body);
+    assert.equal(third.json.camera.hidden, true);
+    feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
+    assert.equal(feed.cameras[0].hidden, true, 'hidden OSM review reaches new clients');
+  } finally { await t.close(); }
 });

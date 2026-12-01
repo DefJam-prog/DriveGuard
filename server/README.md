@@ -33,7 +33,18 @@ X-DG-Signature: base64 DER ECDSA-SHA256 over
 | POST | `/v1/cameras/{id}/votes` | yes | `{present, reporterLat, reporterLon}` "still there" / "gone" |
 | GET | `/v1/cameras/pending?lat=&lon=` | yes | unconfirmed cameras within 5 km, for confirmation |
 | GET | `/v1/cameras?since=&south=&west=&north=&east=` | no | change feed of confirmed cameras and deletions; `cursor` is the next `since` |
+| POST | `/v1/disputes` | yes | `{osmId, lat, lon, reporterLat, reporterLon}` "this OSM camera does not exist" (opens/joins a review) |
 | GET | `/health` | no | liveness |
+
+## Camera types
+
+- **MOBILE** (temporary): public after `MIN_CONFIRMATIONS` (2); removed by `MIN_DENIALS` (2) "gone" votes; 6 h TTL.
+- **FIXED**: public at once ("under review"); permanent (no expiry) after `FIXED_PERMANENT_CONFIRMATIONS` (3)
+  confirmations by other devices; hidden for everybody after `HIDE_DENIALS` (3) "gone" votes that outnumber
+  "still there"; an unconfirmed one lives `FIXED_PENDING_TTL_MS` (30 days).
+- **OSM** (review of an OpenStreetMap camera, by `osm_id`): opened by "camera does not exist"; the report counts as
+  the first "gone" (`DISPUTE_COUNTS_AS_DENIAL`). 3 "gone" hide the OSM camera in every app; 3 "still there" by
+  others close the review.
 
 ## Abuse protection
 

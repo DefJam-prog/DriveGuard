@@ -11,7 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
-@HiltViewModel class DriveGuardViewModel @Inject constructor(val session: TripSessionManager, private val preferences: SettingsRepository, private val historyRepository: HistoryRepository, private val cameraRepository: SpeedCameraRepository, private val truckRestrictionRepository: TruckRestrictionRepository, private val osmTruckRestrictionRepository: OsmTruckRestrictionRepository) : ViewModel() {
+@HiltViewModel class DriveGuardViewModel @Inject constructor(val session: TripSessionManager, private val preferences: SettingsRepository, private val historyRepository: HistoryRepository, private val cameraRepository: SpeedCameraRepository, private val truckRestrictionRepository: TruckRestrictionRepository, private val osmTruckRestrictionRepository: OsmTruckRestrictionRepository, private val cameraSync: CameraSyncClient) : ViewModel() {
     val trip = session.state
     val settings = session.settings
     val trips = historyRepository.trips.catch { session.error(L10n.text("Не удалось загрузить историю")); emit(emptyList()) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -22,7 +22,8 @@ import kotlinx.coroutines.launch
         .cameraQueryCentres()
         .flatMapLatest { (lat, lon) -> cameraRepository.around(lat, lon) }
         .map { rows -> rows.filter { it.expiresAt == null || it.expiresAt > System.currentTimeMillis() }.map { row ->
-        SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh)
+        SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh,
+            underReview = row.remoteId != null && !row.verified)
     } }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     /** Total number of cameras in the database, for "База камер · N". */
@@ -104,6 +105,32 @@ import kotlinx.coroutines.launch
             .onFailure { session.error(L10n.text("Не удалось изменить камеру")) } }
     }
     fun confirmCamera(id: Long, present: Boolean) = session.confirmCameraPresence(id, present)
+    /** "Report a camera that does not exist" at the driver's position; [onResult] gets a message to show. */
+    fun reportMissingCamera(latitude: Double, longitude: Double, onResult: (String) -> Unit) {
+        val shareFrom = (latitude to longitude).takeIf { settings.value.cameraSync }
+        viewModelScope.launch {
+            val message = runCatching { cameraRepository.reportMissing(latitude, longitude, shareFrom) }.fold(
+                onSuccess = { result -> when (result) {
+                    SpeedCameraRepository.MissingReport.NOT_FOUND -> L10n.text("В радиусе 100 м нет камеры из базы.")
+                    SpeedCameraRepository.MissingReport.SHARED -> L10n.text("Камера скрыта и отправлена на проверку. Если ещё два водителя подтвердят, что её нет, она исчезнет у всех.")
+                    SpeedCameraRepository.MissingReport.LOCAL_ONLY -> L10n.text("Камера скрыта на этом телефоне. Чтобы её проверили другие водители, включите «Обмен мобильными камерами» и подключитесь к интернету.")
+                } },
+                onFailure = { L10n.text("Не удалось отправить сообщение о камере") })
+            onResult(message)
+        }
+    }
+    /**
+     * Connection lamp: true while the DriveGuard server answers. Checked every 30 s while the
+     * screen is visible and camera sharing is on; off (offline mode) when sharing is off.
+     */
+    val serverOnline: StateFlow<Boolean> = settings.map { it.cameraSync }.distinctUntilChanged()
+        .flatMapLatest { enabled ->
+            if (!enabled) flowOf(false) else merge(
+                cameraSync.online,
+                flow { while (true) { emit(cameraSync.ping()); kotlinx.coroutines.delay(30_000) } }
+            )
+        }.distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     fun addTruckRestriction(latitude: Double, longitude: Double, type: TruckRestrictionKind, value: Double) {
         viewModelScope.launch { runCatching { truckRestrictionRepository.add(latitude, longitude, type, value) }
             .onFailure { session.error(L10n.text("Не удалось сохранить ограничение грузовика")) } }

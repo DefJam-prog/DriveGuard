@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS cameras (
   deleted       SMALLINT NOT NULL DEFAULT 0,
   seq           BIGINT NOT NULL
 );
+-- v2: fixed cameras and "camera does not exist" reports.
+--   type MOBILE | FIXED | OSM (OSM = a report about an OpenStreetMap camera, keyed by osm_id)
+ALTER TABLE cameras ADD COLUMN IF NOT EXISTS osm_id BIGINT;
+ALTER TABLE cameras ADD COLUMN IF NOT EXISTS permanent SMALLINT NOT NULL DEFAULT 0;
+ALTER TABLE cameras ADD COLUMN IF NOT EXISTS hidden SMALLINT NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS cameras_osm_open ON cameras(osm_id) WHERE osm_id IS NOT NULL AND deleted = 0;
 CREATE INDEX IF NOT EXISTS cameras_seq ON cameras(seq);
 CREATE INDEX IF NOT EXISTS cameras_geo ON cameras(lat, lon);
 CREATE INDEX IF NOT EXISTS cameras_expires ON cameras(deleted, expires_at);

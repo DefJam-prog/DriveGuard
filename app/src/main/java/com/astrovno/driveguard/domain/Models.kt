@@ -18,7 +18,9 @@ object StandardTruckProfile {
 }
 data class SpeedCameraUiModel(
     val id: Long, val latitude: Double, val longitude: Double, val type: CameraKind,
-    val directionDegrees: Int?, val createdAt: Long, val expiresAt: Long?, val speedLimitKmh: Int? = null
+    val directionDegrees: Int?, val createdAt: Long, val expiresAt: Long?, val speedLimitKmh: Int? = null,
+    /** A shared fixed camera or an OSM camera whose existence other drivers are checking. */
+    val underReview: Boolean = false
 )
 data class TruckRestrictionUiModel(
     val id: Long, val latitude: Double, val longitude: Double, val type: TruckRestrictionKind,

@@ -59,7 +59,11 @@ private data class TruckSignState(val type: EventType, val value: Double?)
     /** Colours of "straight ahead" cues, drawn by the app at the top screen edge ([TopEdgeGlow]). */
     onTopEdgeCues: (List<Color>) -> Unit = {},
     /** Distance (m) and posted limit of the camera shown on screen, for the floating window. */
-    onCameraApproachDetails: (Float?, Int?) -> Unit = { _, _ -> }
+    onCameraApproachDetails: (Float?, Int?) -> Unit = { _, _ -> },
+    /** Connection lamp above the speedometer: lit while the DriveGuard server answers. */
+    serverOnline: Boolean = false,
+    /** "Report a camera that does not exist" at (lat, lon); the callback receives the message to show. */
+    onReportMissingCamera: (Double, Double, (String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
@@ -197,6 +201,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (driving) 5.dp else 12.dp)
                 ) {
+                    ServerLamp(serverOnline)
                     SpeedDisplay(trip.speedMps, settings.unit, Modifier.fillMaxWidth(), danger = settings.speedThresholdKmh > 0 && (trip.speedMps ?: 0f) * 3.6f > settings.speedThresholdKmh, driving = driving, maxFontSp = if(compactLayout) 88f * speedScale / LocalDensity.current.fontScale else null, digitScale = 1.12f)
                     val shownLimit = approach?.camera?.speedLimitKmh ?: trip.limitKmh
                     val signSize = if(compactLayout) (72f * speedScale).dp else if(driving) 104.dp else 78.dp
@@ -318,6 +323,12 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                 currentBearing = cameraHeading,
                 unit = settings.unit,
                 onDismiss = { addCameraDialog = false },
+                onReportMissing = {
+                    val fix = trip.location
+                    if (fix == null || trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()))
+                        cameraMessage = L10n.text("Ожидается точное GPS-положение. Сообщить о камере можно, когда GPS подключится.")
+                    else { addCameraDialog = false; onReportMissingCamera(fix.latitude, fix.longitude) { cameraMessage = it } }
+                },
                 onSave = { type, direction, speedLimit ->
                     val fix = trip.location
                     when {
@@ -352,6 +363,15 @@ private data class TruckSignState(val type: EventType, val value: Double?)
         }
         if (restrictionListDialog) TruckRestrictionListDialog(restrictions, onDeleteRestriction) { restrictionListDialog = false }
         trip.cameraPromptId?.let { cameraId ->
+            cameras.firstOrNull { it.id == cameraId && it.type == CameraKind.FIXED && it.underReview }?.let { camera ->
+                AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text(L10n.text("Камера на проверке"), fontSize = 24.sp) },
+                    text = { Text(L10n.text("{0} · направление: {1}. Эта камера ещё установлена? Ответ увидят другие водители: после трёх «есть» камера закрепится, после трёх «нет» исчезнет.", cameraDistance(trip, camera), directionLabel(camera.directionDegrees)), fontSize = 18.sp) },
+                    confirmButton = { TextButton(onClick = { onConfirmCamera(camera.id, true) }, modifier = Modifier.heightIn(min = 60.dp)) { Text(L10n.text("Есть"), fontSize = 18.sp) } },
+                    dismissButton = { TextButton(onClick = { onConfirmCamera(camera.id, false) }, modifier = Modifier.heightIn(min = 60.dp)) { Text(L10n.text("Камеры нет"), color = DG.Danger, fontSize = 18.sp) } }
+                )
+            }
             cameras.firstOrNull { it.id == cameraId && it.type == CameraKind.MOBILE }?.let { camera ->
                 AlertDialog(
                     onDismissRequest = {},
@@ -790,7 +810,7 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
     CameraDirectionChoice.OPPOSITE -> "Встречно"
 })
 
-@Composable private fun CameraAddDialog(currentBearing: Float?, unit: SpeedUnit, onDismiss: () -> Unit, onSave: (CameraKind, CameraDirectionChoice, Int?) -> Unit) {
+@Composable private fun CameraAddDialog(currentBearing: Float?, unit: SpeedUnit, onDismiss: () -> Unit, onReportMissing: () -> Unit, onSave: (CameraKind, CameraDirectionChoice, Int?) -> Unit) {
     var type by remember { mutableStateOf(CameraKind.FIXED) }
     val directions = CameraDirectionChoice.entries
     var selectedDirection by remember { mutableStateOf(CameraDirectionChoice.BOTH) }
@@ -861,6 +881,13 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f).heightIn(min = 58.dp)) { Text(L10n.text("Отмена"), fontSize = 18.sp) }
                     Button(onClick = { onSave(type, selectedDirection, selectedSpeedLimit) }, modifier = Modifier.weight(1f).heightIn(min = 58.dp)) { Text(L10n.text("Сохранить"), fontSize = 18.sp) }
                 }
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(onClick = onReportMissing, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                    Icon(Icons.Outlined.Close, null, tint = DG.Danger, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(L10n.text("Сообщить о несуществующей камере"), fontSize = 17.sp, color = DG.Danger)
+                }
+                Text(L10n.text("Ближайшая камера в радиусе 100 м от вас будет скрыта и отправлена на проверку другим водителям."), Modifier.fillMaxWidth().padding(top = 6.dp), color = DG.Secondary, fontSize = 14.sp)
             }
         }
     }
@@ -981,3 +1008,12 @@ private fun cameraDistance(trip: TripDashboardUiState, camera: SpeedCameraUiMode
 ) } }
 
 
+
+/** Small lamp above the speedometer: green while the DriveGuard server is reachable, dim when offline. */
+@Composable private fun ServerLamp(online: Boolean) {
+    Box(
+        Modifier.size(10.dp).clip(androidx.compose.foundation.shape.CircleShape)
+            .background(if (online) Color(0xFF34C759) else DG.Outline.copy(alpha = .5f))
+            .semantics { contentDescription = L10n.text(if (online) "Сервер на связи" else "Офлайн-режим") }
+    )
+}

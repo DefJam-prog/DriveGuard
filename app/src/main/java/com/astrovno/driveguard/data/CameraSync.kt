@@ -83,7 +83,10 @@ object CameraSyncProtocol {
 
 data class RemoteCamera(
     val id: String, val latitude: Double, val longitude: Double, val directionDegrees: Int?, val speedLimitKmh: Int?,
-    val createdAt: Long, val expiresAt: Long, val verified: Boolean, val deleted: Boolean
+    val createdAt: Long, val expiresAt: Long, val verified: Boolean, val deleted: Boolean,
+    /** MOBILE, FIXED, or OSM (a review of an OpenStreetMap camera, see [osmId]). */
+    val type: String = "MOBILE", val permanent: Boolean = false, val hidden: Boolean = false,
+    val denials: Int = 0, val osmId: Long? = null
 ) {
     companion object {
         fun from(json: JSONObject) = RemoteCamera(
@@ -92,7 +95,9 @@ data class RemoteCamera(
             directionDegrees = if (json.isNull("direction")) null else json.optInt("direction"),
             speedLimitKmh = if (json.isNull("speedLimit")) null else json.optInt("speedLimit"),
             createdAt = json.optLong("createdAt"), expiresAt = json.optLong("expiresAt"),
-            verified = json.optBoolean("verified"), deleted = json.optBoolean("deleted")
+            verified = json.optBoolean("verified"), deleted = json.optBoolean("deleted"),
+            type = json.optString("type", "MOBILE"), permanent = json.optBoolean("permanent"), hidden = json.optBoolean("hidden"),
+            denials = json.optInt("denials"), osmId = if (json.has("osmId") && !json.isNull("osmId")) json.optLong("osmId") else null
         )
     }
 }
@@ -120,12 +125,19 @@ class CameraSyncException(val status: Int, val code: String) : Exception("Camera
         get() = prefs.getLong("clock_offset", 0L)
         set(value) { prefs.edit().putLong("clock_offset", value).apply() }
 
-    suspend fun report(latitude: Double, longitude: Double, directionDegrees: Int?, speedLimitKmh: Int?,
+    suspend fun report(type: String, latitude: Double, longitude: Double, directionDegrees: Int?, speedLimitKmh: Int?,
                        reporterLat: Double, reporterLon: Double): RemoteCamera {
-        val body = JSONObject().put("lat", latitude).put("lon", longitude).put("type", "MOBILE")
+        val body = JSONObject().put("lat", latitude).put("lon", longitude).put("type", type)
             .put("direction", directionDegrees ?: JSONObject.NULL).put("speedLimit", speedLimitKmh ?: JSONObject.NULL)
             .put("reporterLat", reporterLat).put("reporterLon", reporterLon)
         return RemoteCamera.from(signed("POST", "/v1/cameras", body).getJSONObject("camera"))
+    }
+
+    /** "This OpenStreetMap camera does not exist": opens or joins its review on the server. */
+    suspend fun dispute(osmId: Long, latitude: Double, longitude: Double, reporterLat: Double, reporterLon: Double): RemoteCamera {
+        val body = JSONObject().put("osmId", osmId).put("lat", latitude).put("lon", longitude)
+            .put("reporterLat", reporterLat).put("reporterLon", reporterLon)
+        return RemoteCamera.from(signed("POST", "/v1/disputes", body).getJSONObject("camera"))
     }
 
     suspend fun vote(remoteId: String, present: Boolean, reporterLat: Double, reporterLon: Double): RemoteCamera? {
@@ -144,7 +156,7 @@ class CameraSyncException(val status: Int, val code: String) : Exception("Camera
     /** Public change feed of confirmed cameras (and deletions) in [area] after [since]. */
     suspend fun changes(since: Long, area: CameraSyncProtocol.SyncArea): Page = withContext(Dispatchers.IO) {
         val url = "$baseUrl/v1/cameras?since=$since&south=${area.south}&west=${area.west}&north=${area.north}&east=${area.east}"
-        http.newCall(Request.Builder().url(url).header("User-Agent", USER_AGENT).get().build()).execute().use { response ->
+        tracked { http.newCall(Request.Builder().url(url).header("User-Agent", USER_AGENT).get().build()).execute() }.use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) throw CameraSyncException(response.code, runCatching { JSONObject(text).optString("error") }.getOrDefault(""))
             val root = JSONObject(text)
@@ -205,25 +217,50 @@ class CameraSyncException(val status: Int, val code: String) : Exception("Camera
             .header("X-DG-Nonce", nonce)
             .header("X-DG-Signature", signature)
         if (method == "GET") builder.get() else builder.method(method, body.toRequestBody(json))
-        http.newCall(builder.build()).execute().use { response ->
+        tracked { http.newCall(builder.build()).execute() }.use { response ->
             val text = response.body?.string().orEmpty()
             val root = runCatching { JSONObject(text) }.getOrDefault(JSONObject())
             if (root.has("serverTime")) clockOffsetMs = root.getLong("serverTime") - System.currentTimeMillis()
-            if (!response.isSuccessful) throw CameraSyncException(response.code, root.optString("error"))
+            if (!response.isSuccessful) throw CameraSyncException(response.code, root.optString("error")).also { if (response.code >= 500) onlineState.value = false }
             root
         }
     }
 
-    /** Shared cameras the driver said are not there; they are not downloaded again for a day. */
-    fun dismiss(remoteId: String) {
+    /**
+     * The driver's own answers about shared cameras ("still there" / "gone"), kept for 30 days so
+     * the same camera is not asked about again and a dismissed one is not downloaded again.
+     */
+    fun rememberAnswer(remoteId: String, present: Boolean) {
         val now = System.currentTimeMillis()
-        val kept = dismissedEntries(now).plus("$remoteId|$now").toSet()
-        prefs.edit().putStringSet("dismissed", kept).apply()
+        val kept = answerEntries(now).filterNot { it.startsWith("$remoteId|") } + "$remoteId|$now|${if (present) 1 else 0}"
+        prefs.edit().putStringSet("answers", kept.toSet()).apply()
     }
-    fun isDismissed(remoteId: String) = dismissedEntries(System.currentTimeMillis()).any { it.substringBefore('|') == remoteId }
-    private fun dismissedEntries(now: Long) = prefs.getStringSet("dismissed", emptySet()).orEmpty()
-        .filter { (it.substringAfter('|').toLongOrNull() ?: 0L) > now - 24 * 3600_000L }
+    /** true = "still there", false = "gone", null = not answered. */
+    fun answer(remoteId: String): Boolean? = answerEntries(System.currentTimeMillis())
+        .firstOrNull { it.startsWith("$remoteId|") }?.substringAfterLast('|')?.let { it == "1" }
+    private fun answerEntries(now: Long) = prefs.getStringSet("answers", emptySet()).orEmpty()
+        .filter { it.split('|').getOrNull(1)?.toLongOrNull()?.let { at -> at > now - 30 * 86400_000L } == true }
 
+    private val onlineState = kotlinx.coroutines.flow.MutableStateFlow(false)
+    /** True while the last request reached the DriveGuard server; false after a network failure. */
+    val online: kotlinx.coroutines.flow.StateFlow<Boolean> = onlineState
+
+    /** Cheap reachability check for the connection lamp. */
+    suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            http.newCall(Request.Builder().url("$baseUrl/health").header("User-Agent", USER_AGENT).get().build()).execute().use { it.isSuccessful }
+        }.getOrDefault(false).also { onlineState.value = it }
+    }
+
+    /** Runs an HTTP call and records whether the server was reachable. */
+    private inline fun <T> tracked(block: () -> T): T = try {
+        block().also { onlineState.value = true }
+    } catch (e: CameraSyncException) {
+        // The server answered (with an error), so it is reachable; 5xx means it is not healthy.
+        onlineState.value = e.status < 500; throw e
+    } catch (e: java.io.IOException) {
+        onlineState.value = false; throw e
+    }
     var cursorArea: String?
         get() = prefs.getString("cursor_area", null)
         set(value) { prefs.edit().putString("cursor_area", value).apply() }
