@@ -120,16 +120,14 @@ import kotlinx.coroutines.launch
         }
     }
     /**
-     * Connection lamp: true while the DriveGuard server answers. Checked every 30 s while the
-     * screen is visible and camera sharing is on; off (offline mode) when sharing is off.
+     * Connection lamp: true while the DriveGuard server answers. /health is checked at once and
+     * then every 30 s while the screen is visible (it sends no data, so it runs even with camera
+     * sharing off); every real sync request updates it too.
      */
-    val serverOnline: StateFlow<Boolean> = settings.map { it.cameraSync }.distinctUntilChanged()
-        .flatMapLatest { enabled ->
-            if (!enabled) flowOf(false) else merge(
-                cameraSync.online,
-                flow { while (true) { emit(cameraSync.ping()); kotlinx.coroutines.delay(30_000) } }
-            )
-        }.distinctUntilChanged()
+    val serverOnline: StateFlow<Boolean> = merge(
+        cameraSync.online,
+        flow { while (true) { emit(cameraSync.ping()); kotlinx.coroutines.delay(30_000) } }
+    ).distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
     fun addTruckRestriction(latitude: Double, longitude: Double, type: TruckRestrictionKind, value: Double) {
         viewModelScope.launch { runCatching { truckRestrictionRepository.add(latitude, longitude, type, value) }
