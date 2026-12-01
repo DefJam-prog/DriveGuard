@@ -59,7 +59,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
     /** Colours of "straight ahead" cues, drawn by the app at the top screen edge ([TopEdgeGlow]). */
     onTopEdgeCues: (List<Color>) -> Unit = {},
     /** Distance (m) and posted limit of the camera shown on screen, for the floating window. */
-    onCameraApproachDetails: (Float?, Int?) -> Unit = { _, _ -> },
+    onCameraApproachDetails: (Float?, Int?, Int?) -> Unit = { _, _, _ -> },
     /** Connection lamp above the speedometer: lit while the DriveGuard server answers. */
     serverOnline: Boolean = false,
     /** "Report a camera that does not exist" at (lat, lon); the callback receives the message to show. */
@@ -137,8 +137,10 @@ private data class TruckSignState(val type: EventType, val value: Double?)
         // Distance (in the same 50 m steps as shown) and limit for the floating window.
         val approachStep = approach?.distanceMeters?.let { kotlin.math.round(it / 50f) * 50f }
         val approachLimit = approach?.camera?.speedLimitKmh
-        LaunchedEffect(approachStep, approachLimit) { onCameraApproachDetails(approach?.distanceMeters, approachLimit) }
-        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true); onCameraApproachDetails(null, null) } }
+        // Truck profile: a camera's separate truck limit is shown as an extra sign left of the car limit.
+        val approachTruckLimit = approach?.camera?.truckSpeedLimitKmh?.takeIf { settings.truck }
+        LaunchedEffect(approachStep, approachLimit, approachTruckLimit) { onCameraApproachDetails(approach?.distanceMeters, approachLimit, approachTruckLimit) }
+        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true); onCameraApproachDetails(null, null, null) } }
         val topModeControls: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -210,6 +212,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                     val signSize = if(compactLayout) (72f * speedScale).dp else if(driving) 104.dp else 78.dp
                     SpeedAndTruckSigns(
                         limitKmh = shownLimit,
+                        truckLimitKmh = approachTruckLimit,
                         restriction = truckRestrictionSign,
                         unit = settings.unit,
                         size = signSize,
@@ -406,6 +409,8 @@ private data class CameraApproachVisual(val camera: SpeedCameraUiModel, val dist
 
 @Composable private fun SpeedAndTruckSigns(
     limitKmh: Int?,
+    /** Separate truck limit of the camera ahead; slides in to the left of the car limit. */
+    truckLimitKmh: Int?,
     restriction: TruckSignState?,
     unit: SpeedUnit,
     size: androidx.compose.ui.unit.Dp,
@@ -413,6 +418,17 @@ private data class CameraApproachVisual(val camera: SpeedCameraUiModel, val dist
 ) {
     Box(modifier.height(size), contentAlignment = Alignment.Center) {
         SpeedLimitSign(limitKmh, size = size, unit = unit)
+        // Keep the last value while sliding out instead of collapsing to an empty sign.
+        var lastTruckLimit by remember { mutableStateOf(truckLimitKmh) }
+        truckLimitKmh?.let { lastTruckLimit = it }
+        AnimatedVisibility(
+            visible = truckLimitKmh != null,
+            enter = slideInHorizontally(initialOffsetX = { -it }) + fadeIn(tween(360)),
+            exit = slideOutHorizontally(targetOffsetX = { -it }) + fadeOut(tween(240)),
+            modifier = Modifier.align(Alignment.Center).offset(x = -size * .92f)
+        ) {
+            TruckSpeedLimitCard(lastTruckLimit, size = size, unit = unit)
+        }
         AnimatedVisibility(
             visible = restriction != null,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(tween(360)),
@@ -1023,4 +1039,17 @@ private fun cameraDistance(trip: TripDashboardUiState, camera: SpeedCameraUiMode
             .background(if (online) Color(0xFF34C759) else DG.Outline.copy(alpha = .5f))
             .semantics { contentDescription = L10n.text(if (online) "Сервер на связи" else "Офлайн-режим") }
     )
+}
+/** Speed limit for trucks: the usual round sign with a small truck badge above it. */
+@Composable private fun TruckSpeedLimitCard(limitKmh: Int?, size: androidx.compose.ui.unit.Dp, unit: SpeedUnit) {
+    Box(Modifier.size(size).semantics { contentDescription = L10n.text("Ограничение для грузовиков: {0}", limitKmh ?: "—") }, contentAlignment = Alignment.Center) {
+        SpeedLimitSign(limitKmh, size = size * .86f, unit = unit, modifier = Modifier.align(Alignment.BottomCenter))
+        Box(
+            Modifier.align(Alignment.TopCenter).size(size * .34f).clip(androidx.compose.foundation.shape.CircleShape)
+                .background(Color.White).border(2.dp, Color.Black, androidx.compose.foundation.shape.CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Outlined.LocalShipping, null, tint = Color.Black, modifier = Modifier.size(size * .22f))
+        }
+    }
 }

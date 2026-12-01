@@ -20,7 +20,9 @@ data class SpeedCameraUiModel(
     val id: Long, val latitude: Double, val longitude: Double, val type: CameraKind,
     val directionDegrees: Int?, val createdAt: Long, val expiresAt: Long?, val speedLimitKmh: Int? = null,
     /** A shared fixed camera or an OSM camera whose existence other drivers are checking. */
-    val underReview: Boolean = false
+    val underReview: Boolean = false,
+    /** Separate limit for trucks (OSM maxspeed:hgv), km/h. */
+    val truckSpeedLimitKmh: Int? = null
 )
 data class TruckRestrictionUiModel(
     val id: Long, val latitude: Double, val longitude: Double, val type: TruckRestrictionKind,
@@ -39,7 +41,9 @@ data class RoadEventUiModel(
     val updatedAt: Long, val demo: Boolean = false, val latitude: Double? = null,
     val longitude: Double? = null, val details: String = "", val restrictionValue: Double? = null,
     /** Posted limit of a speed camera (km/h), when known. */
-    val speedLimitKmh: Int? = null
+    val speedLimitKmh: Int? = null,
+    /** Separate limit for trucks at the camera (OSM maxspeed:hgv), when known. */
+    val truckSpeedLimitKmh: Int? = null
 )
 data class LocationQualityUiModel(val status: GpsStatus = GpsStatus.IDLE, val accuracy: Float? = null, val stale: Boolean = false)
 data class Fix(val latitude: Double, val longitude: Double, val speedMps: Float?, val accuracy: Float, val bearing: Float?, val elapsedNanos: Long, val time: Long)

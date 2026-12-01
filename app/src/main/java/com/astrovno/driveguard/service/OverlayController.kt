@@ -48,6 +48,9 @@ object FloatingWindowIntent {
     private var speed: TextView? = null
     private var unit: TextView? = null
     private var sign: TextView? = null
+    /** Truck limit of the camera ahead (truck profile), left of the main sign. */
+    private var truckSign: TextView? = null
+    private var visualCameraTruckLimit: Int? = null
     private var cameraHead: ImageView? = null
     private var distanceTab: TextView? = null
     private var cameraFacesViewer = true
@@ -103,6 +106,12 @@ object FloatingWindowIntent {
         speed = label(38f, true); unit = label(12f)
         numbersView.addView(speed); numbersView.addView(unit)
         panelView.addView(numbersView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        truckSign = label(13f, true).apply {
+            setTextColor(Color.BLACK); visibility = View.GONE; setLineSpacing(0f, .85f)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke(dp(4), red) }
+            contentDescription = L10n.text("Ограничение для грузовиков")
+        }
+        panelView.addView(truckSign, LinearLayout.LayoutParams(dp(52), dp(52)).apply { leftMargin = dp(8) })
         sign = label(22f, true).apply { setTextColor(Color.BLACK) }
         panelView.addView(sign, LinearLayout.LayoutParams(dp(48), dp(48)).apply { leftMargin = dp(12) })
         cameraHead = ImageView(context).apply {
@@ -222,9 +231,10 @@ object FloatingWindowIntent {
         if (root != null) render(latestTrip, latest)
     }
     /** Distance and limit of the camera the dashboard is showing (also covers demo mode). */
-    fun setCameraApproachDetails(distanceMeters: Float?, speedLimitKmh: Int?) {
+    fun setCameraApproachDetails(distanceMeters: Float?, speedLimitKmh: Int?, truckSpeedLimitKmh: Int? = null) {
         visualCameraDistance = distanceMeters
         visualCameraLimit = speedLimitKmh
+        visualCameraTruckLimit = truckSpeedLimitKmh
         if (root != null) render(latestTrip, latest)
     }
     private fun launchApp(action: String) {
@@ -263,6 +273,11 @@ object FloatingWindowIntent {
         applyMode(view, settings, cameraAlert)
 
         val limit = if (cameraAlert) cameraLimit ?: trip.limitKmh else trip.limitKmh
+        val truckLimit = if (cameraAlert && settings.truck) (if (visualCameraApproach) visualCameraTruckLimit else null) ?: cameraEvent?.truckSpeedLimitKmh else null
+        truckSign?.let { t ->
+            if (truckLimit != null) t.text = "🚚\n" + if (settings.unit == SpeedUnit.KMH) truckLimit.toString() else Format.speed(truckLimit / 3.6f, settings.unit)
+            setVisibleAnimated(t, truckLimit != null)
+        }
         sign?.visibility = if (cameraAlert || settings.overlaySize != OverlaySize.MINI && settings.overlayLimit) View.VISIBLE else View.GONE
         sign?.text = limit?.let { if(settings.unit == SpeedUnit.KMH) it.toString() else Format.speed(it / 3.6f, settings.unit) } ?: "—"
         sign?.setTextColor(if(limit == null) { if(settings.lightTheme) Color.rgb(82,109,121) else Color.LTGRAY } else Color.BLACK)
@@ -378,7 +393,7 @@ object FloatingWindowIntent {
         cameraMode = null
         root?.let { runCatching { wm.removeView(it) } }
         root = null; params = null; cluster = null; panel = null; numbers = null
-        speed = null; unit = null; sign = null; cameraHead = null; distanceTab = null; event = null
+        speed = null; unit = null; sign = null; truckSign = null; cameraHead = null; distanceTab = null; event = null
         mutableVisible.value = false
     }
 

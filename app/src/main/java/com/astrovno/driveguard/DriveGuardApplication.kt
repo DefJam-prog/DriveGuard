@@ -16,7 +16,7 @@ import javax.inject.Singleton
 @Module @InstallIn(SingletonComponent::class)
 object AppModule {
     @Provides @Singleton fun database(@ApplicationContext context: Context): DriveGuardDatabase =
-        Room.databaseBuilder(context, DriveGuardDatabase::class.java, "driveguard.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13).build()
+        Room.databaseBuilder(context, DriveGuardDatabase::class.java, "driveguard.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14).build()
     @Provides fun trips(database: DriveGuardDatabase): TripDao = database.trips()
     @Provides fun cameras(database: DriveGuardDatabase): SpeedCameraDao = database.cameras()
     @Provides fun truckRestrictions(database: DriveGuardDatabase): TruckRestrictionDao = database.truckRestrictions()
@@ -100,6 +100,12 @@ object AppModule {
         override fun migrate(db: SupportSQLiteDatabase) {
             // Cameras that drivers reported as non-existent.
             db.execSQL("ALTER TABLE `speed_cameras` ADD COLUMN `hidden` INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+    private val MIGRATION_13_14 = object : Migration(13, 14) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Truck speed limit (OSM maxspeed:hgv); filled by the next snapshot re-import.
+            db.execSQL("ALTER TABLE `speed_cameras` ADD COLUMN `truckSpeedLimitKmh` INTEGER")
         }
     }
 }

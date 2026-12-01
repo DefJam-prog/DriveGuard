@@ -42,7 +42,9 @@ data class SpeedCameraEntity(
     /** False for a shared camera that other drivers have not confirmed yet. */
     val verified: Boolean = true,
     /** Hidden after drivers reported that the camera does not exist; kept so OSM refreshes cannot bring it back. */
-    val hidden: Boolean = false
+    val hidden: Boolean = false,
+    /** Separate limit for trucks (OSM maxspeed:hgv), km/h; null when there is none. */
+    val truckSpeedLimitKmh: Int? = null
 )
 /** One grid square of cameras on a zoomed-out map. */
 data class CameraGridCell(val gy: Long, val gx: Long, val latitude: Double, val longitude: Double, val count: Int)
@@ -156,7 +158,7 @@ data class OsmTruckRestrictionEntity(
     @Query("SELECT COUNT(*) FROM osm_truck_restrictions") suspend fun count(): Int
     @Query("DELETE FROM osm_truck_restrictions") suspend fun clearAll()
 }
-@Database(entities = [TripEntity::class, TrackPoint::class, EventEntity::class, SpeedCameraEntity::class, TruckRestrictionEntity::class, OsmTruckRestrictionEntity::class], version = 13, exportSchema = true)
+@Database(entities = [TripEntity::class, TrackPoint::class, EventEntity::class, SpeedCameraEntity::class, TruckRestrictionEntity::class, OsmTruckRestrictionEntity::class], version = 14, exportSchema = true)
 abstract class DriveGuardDatabase : RoomDatabase() { abstract fun trips(): TripDao; abstract fun cameras(): SpeedCameraDao; abstract fun truckRestrictions(): TruckRestrictionDao; abstract fun osmTruckRestrictions(): OsmTruckRestrictionDao }
 @Singleton class HistoryRepository @Inject constructor(val dao: TripDao) {
     val trips = dao.observeTrips()
@@ -410,7 +412,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
     private suspend fun importBundledOsmSnapshotOnce() = withContext(Dispatchers.IO) {
         val prefs = contextPrefs()
         // Bump when the snapshot or its parsing changes (v2: country speed codes, mph, ranges).
-        val snapshotVersion = "2026-11-25T13:09:00Z+maxspeed-v2"
+        val snapshotVersion = "2026-11-25T13:09:00Z+maxspeed-v3-hgv"
         if (prefs.getString("snapshot_version", null) == snapshotVersion) return@withContext
         try {
             // Re-import bundled rows so their fields are parsed again; keep ones under review or hidden.
@@ -431,6 +433,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
                         var propertyId: String? = null
                         var highway: String? = null
                         var maxspeed: String? = null
+                        var maxspeedHgv: String? = null
                         var direction: String? = null
                         var lon = Double.NaN
                         var lat = Double.NaN
@@ -445,6 +448,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
                                             "@id" -> propertyId = reader.nextPrimitiveOrNull()
                                             "highway" -> highway = reader.nextPrimitiveOrNull()
                                             "maxspeed" -> maxspeed = reader.nextPrimitiveOrNull()
+                                            "maxspeed:hgv" -> maxspeedHgv = reader.nextPrimitiveOrNull()
                                             "direction" -> direction = reader.nextPrimitiveOrNull()
                                             else -> reader.skipValue()
                                         }
@@ -473,7 +477,8 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
                         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
                         val speed = MaxSpeed.parse(maxspeed)
                         batch += SpeedCameraEntity(latitude = lat, longitude = lon, type = "FIXED", directionDegrees = parseOsmDirection(direction.orEmpty()),
-                            createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = osmId, bundledOsm = true)
+                            createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = osmId, bundledOsm = true,
+                            truckSpeedLimitKmh = MaxSpeed.parse(maxspeedHgv))
                         if (batch.size >= OSM_IMPORT_BATCH_SIZE) {
                             dao.insertOsm(batch.toList())
                             imported += batch.size
@@ -546,7 +551,8 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             val speed = MaxSpeed.parse(tags.optString("maxspeed"))
             val direction = parseOsmDirection(tags.optString("direction"))
             batch += SpeedCameraEntity(latitude = lat, longitude = lon, type = "FIXED", directionDegrees = direction,
-                createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = id)
+                createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = id,
+                truckSpeedLimitKmh = MaxSpeed.parse(tags.optString("maxspeed:hgv")))
         }
         if (batch.isNotEmpty()) dao.insertOsm(batch)
         val cacheLatDelta = 30_000.0 / 111_000.0

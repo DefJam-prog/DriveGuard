@@ -246,7 +246,8 @@ import javax.inject.Singleton
                 meters = distance, source = L10n.text("Локальная база"), updatedAt = now,
                 latitude = camera.latitude, longitude = camera.longitude,
                 details = L10n.text("Направление контроля: {0}", camera.directionDegrees?.let(::directionText) ?: L10n.text("оба направления")),
-                speedLimitKmh = camera.speedLimitKmh
+                speedLimitKmh = camera.speedLimitKmh,
+                truckSpeedLimitKmh = camera.truckSpeedLimitKmh
             )
         }
         val restrictionEvents = mutableListOf<RoadEventUiModel>()

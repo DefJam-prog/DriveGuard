@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
         .flatMapLatest { (lat, lon) -> cameraRepository.around(lat, lon) }
         .map { rows -> rows.filter { it.expiresAt == null || it.expiresAt > System.currentTimeMillis() }.map { row ->
         SpeedCameraUiModel(row.id, row.latitude, row.longitude, runCatching { CameraKind.valueOf(row.type) }.getOrDefault(CameraKind.FIXED), row.directionDegrees, row.createdAt, row.expiresAt, row.speedLimitKmh,
-            underReview = row.remoteId != null && !row.verified)
+            underReview = row.remoteId != null && !row.verified, truckSpeedLimitKmh = row.truckSpeedLimitKmh)
     } }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     /** Total number of cameras in the database, for "База камер · N". */
