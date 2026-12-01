@@ -44,6 +44,10 @@ export function loadConfig(overrides = {}) {
     voteMaxDistanceM: num('VOTE_MAX_DISTANCE_M', 2000),
     // Reports closer than this to an existing camera are merged into it as a confirmation.
     mergeDistanceM: num('MERGE_DISTANCE_M', 60),
+    // Mobile reports are merged over a longer stretch of road (drivers press the button at different
+    // moments), when their directions agree within MOBILE_MERGE_ANGLE_DEG or a direction is unknown.
+    mobileMergeDistanceM: num('MOBILE_MERGE_DISTANCE_M', 300),
+    mobileMergeAngleDeg: num('MOBILE_MERGE_ANGLE_DEG', 45),
     pendingRadiusM: num('PENDING_RADIUS_M', 5000),
     // At most this many unconfirmed cameras may be created within ~5 km per hour (flood guard).
     maxUnverifiedPerAreaHour: num('MAX_UNVERIFIED_PER_AREA_HOUR', 20),

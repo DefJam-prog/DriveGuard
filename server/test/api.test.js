@@ -271,3 +271,36 @@ test('"camera does not exist" report on an OSM camera hides it after three "gone
     assert.equal(feed.cameras[0].hidden, true, 'hidden OSM review reaches new clients');
   } finally { await t.close(); }
 });
+test('mobile camera moves to the earliest reported point along the road', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    t.advance(31 * MIN);
+    const b = await t.device();
+    t.advance(31 * MIN);
+    // Driving east (direction 90): A reports 150 m further east than B.
+    const later = { lat: spot.lat, lon: spot.lon + 0.0022, reporterLat: spot.lat, reporterLon: spot.lon + 0.0022, direction: 90 };
+    const earlier = { lat: spot.lat, lon: spot.lon, reporterLat: spot.lat, reporterLon: spot.lon, direction: 90 };
+    const first = await a.call('POST', '/v1/cameras', report(later));
+    const second = await b.call('POST', '/v1/cameras', report(earlier));
+    assert.equal(second.json.status, 'merged');
+    assert.equal(second.json.camera.id, first.json.camera.id);
+    assert.equal(second.json.camera.lon, spot.lon, 'position is the upstream (earliest) point');
+    // A report from the opposite direction is a different camera.
+    const c = await t.device();
+    const opposite = await c.call('POST', '/v1/cameras', report({ ...earlier, direction: 270 }));
+    assert.equal(opposite.json.status, 'created');
+  } finally { await t.close(); }
+});
+test('without a camera direction the drivers\' heading decides the earliest point', async () => {
+  const t = await setup();
+  try {
+    const a = await t.device();
+    const b = await t.device();
+    // Driving north (heading 0), camera "both directions": B reports 100 m further south = earlier.
+    const first = await a.call('POST', '/v1/cameras', report({ direction: null, heading: 0 }));
+    const second = await b.call('POST', '/v1/cameras', report({ direction: null, heading: 0, lat: spot.lat - 0.0009, reporterLat: spot.lat - 0.0009 }));
+    assert.equal(second.json.camera.id, first.json.camera.id);
+    assert.equal(second.json.camera.lat, spot.lat - 0.0009);
+  } finally { await t.close(); }
+});

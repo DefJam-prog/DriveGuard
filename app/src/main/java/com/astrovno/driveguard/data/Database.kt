@@ -575,7 +575,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
      * until three other drivers confirm them.
      */
     suspend fun add(latitude: Double, longitude: Double, type: String, directionDegrees: Int?, speedLimitKmh: Int?,
-                    shareFrom: Pair<Double, Double>? = null): Long {
+                    shareFrom: Pair<Double, Double>? = null, shareHeading: Int? = null): Long {
         require(type == "FIXED" || type == "MOBILE")
         require(speedLimitKmh == null || speedLimitKmh in 10..200)
         val now = System.currentTimeMillis()
@@ -585,7 +585,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             expiresAt = if (type == "MOBILE") now + MOBILE_TTL_MS else null))
         if (shareFrom != null) cleanupScope.launch {
             runCatching {
-                val remote = sync.report(type, latitude, longitude, directionDegrees, speedLimitKmh, shareFrom.first, shareFrom.second)
+                val remote = sync.report(type, latitude, longitude, directionDegrees, speedLimitKmh, shareFrom.first, shareFrom.second, shareHeading)
                 // Our own camera: never ask us whether it is still there.
                 sync.rememberAnswer(remote.id, true)
                 // The server may merge the report into a camera we already have from sync.

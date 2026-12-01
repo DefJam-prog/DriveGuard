@@ -40,6 +40,16 @@ ALTER TABLE cameras ADD COLUMN IF NOT EXISTS permanent SMALLINT NOT NULL DEFAULT
 ALTER TABLE cameras ADD COLUMN IF NOT EXISTS hidden SMALLINT NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX IF NOT EXISTS cameras_osm_open ON cameras(osm_id) WHERE osm_id IS NOT NULL AND deleted = 0;
 CREATE INDEX IF NOT EXISTS cameras_seq ON cameras(seq);
+-- v3: where each driver reported a mobile camera; its shown position is derived from these.
+CREATE TABLE IF NOT EXISTS reports (
+  camera_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  lat       DOUBLE PRECISION NOT NULL,
+  lon       DOUBLE PRECISION NOT NULL,
+  at        BIGINT NOT NULL,
+  PRIMARY KEY (camera_id, device_id)
+);
+ALTER TABLE reports ADD COLUMN IF NOT EXISTS heading SMALLINT; -- driver's travel direction when reporting
 CREATE INDEX IF NOT EXISTS cameras_geo ON cameras(lat, lon);
 CREATE INDEX IF NOT EXISTS cameras_expires ON cameras(deleted, expires_at);
 CREATE TABLE IF NOT EXISTS votes (

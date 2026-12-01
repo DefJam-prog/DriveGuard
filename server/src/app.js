@@ -129,6 +129,7 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     if (body.type !== 'MOBILE' && body.type !== 'FIXED') throw new HttpError(400, 'bad_type');
     if (!optInt(body.direction, 0, 359)) throw new HttpError(400, 'bad_direction');
     if (!optInt(body.speedLimit, 10, 200)) throw new HttpError(400, 'bad_speed_limit');
+    if (!optInt(body.heading, 0, 359)) throw new HttpError(400, 'bad_heading');
     if (distanceM(cLat, cLon, rLat, rLon) > config.reportMaxDistanceM) throw new HttpError(422, 'too_far');
     await store.touch(device.id);
     if (store.isBanned(device)) {
@@ -136,7 +137,7 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
       return [201, { status: 'created', camera: { id: randomBytes(12).toString('base64url'), verified: false } }];
     }
     const result = await store.report(device, {
-      lat: cLat, lon: cLon, type: body.type, direction: body.direction ?? null, speedLimit: body.speedLimit ?? null,
+      lat: cLat, lon: cLon, type: body.type, direction: body.direction ?? null, speedLimit: body.speedLimit ?? null, heading: body.heading ?? null,
     });
     if (result.status === 'area_limit') throw new HttpError(429, 'area_limit', { retryAfter: 600 });
     return [result.status === 'created' ? 201 : 200, { status: result.status, camera: publicCamera(result.camera) }];

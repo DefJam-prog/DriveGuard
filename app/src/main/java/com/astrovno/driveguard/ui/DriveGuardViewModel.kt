@@ -92,7 +92,8 @@ import kotlinx.coroutines.launch
     fun addCamera(latitude: Double, longitude: Double, type: CameraKind, directionDegrees: Int?, speedLimitKmh: Int?) {
         // A mobile camera is shared only while driving (the server checks the phone is near it).
         val shareFrom = trip.value.location?.takeIf { trip.value.active && settings.value.cameraSync }?.let { it.latitude to it.longitude }
-        viewModelScope.launch { runCatching { cameraRepository.add(latitude, longitude, type.name, directionDegrees, speedLimitKmh, shareFrom) }
+        val heading = trip.value.location?.bearing?.takeIf { it.isFinite() }?.let { ((it.toInt() % 360) + 360) % 360 }
+        viewModelScope.launch { runCatching { cameraRepository.add(latitude, longitude, type.name, directionDegrees, speedLimitKmh, shareFrom, heading) }
             .onFailure { session.error(L10n.text("Не удалось сохранить камеру")) } }
     }
     fun deleteCamera(id: Long) { viewModelScope.launch { runCatching { cameraRepository.delete(id) }.onFailure { session.error(L10n.text("Не удалось удалить камеру")) } } }

@@ -11,6 +11,21 @@ export function distanceM(lat1, lon1, lat2, lon2) {
   return 2 * EARTH_M * Math.asin(Math.min(1, Math.sqrt(a)));
 }
 
+/** Signed distance in metres of (lat, lon) from (lat0, lon0) along compass bearing [bearing]. */
+export function alongMetres(lat0, lon0, lat, lon, bearing) {
+  const r = Math.PI / 180;
+  const x = (lon - lon0) * 111_320 * Math.cos(lat0 * r);
+  const y = (lat - lat0) * 111_320;
+  return x * Math.sin(bearing * r) + y * Math.cos(bearing * r);
+}
+
+/** True when either direction is unknown or they differ by at most [maxDeg]. */
+export function directionsAgree(a, b, maxDeg) {
+  if (a === null || a === undefined || b === null || b === undefined) return true;
+  const d = Math.abs(a - b) % 360;
+  return Math.min(d, 360 - d) <= maxDeg;
+}
+
 export function bboxAround(lat, lon, radiusM) {
   const dLat = radiusM / 111_320;
   const dLon = radiusM / (111_320 * Math.max(0.1, Math.abs(Math.cos(lat * Math.PI / 180))));
@@ -75,16 +90,21 @@ export class Store {
   report(device, input) {
     return this.lock.run(() => this.db.tx(async (q) => {
       const now = this.now();
-      const box = bboxAround(input.lat, input.lon, this.config.mergeDistanceM * 2);
+      const mobile = input.type === 'MOBILE';
+      const radius = mobile ? this.config.mobileMergeDistanceM : this.config.mergeDistanceM;
+      const box = bboxAround(input.lat, input.lon, radius * 2);
       const near = await q(`SELECT * FROM cameras WHERE deleted = 0 AND expires_at > $1 AND type = $6
                             AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5 FOR UPDATE`,
         [now, box.south, box.north, box.west, box.east, input.type]);
       const nearest = near
         .map((c) => ({ c, d: distanceM(c.lat, c.lon, input.lat, input.lon) }))
-        .filter(({ d }) => d <= this.config.mergeDistanceM)
+        .filter(({ c, d }) => d <= radius && (!mobile || directionsAgree(c.direction, input.direction, this.config.mobileMergeAngleDeg)))
         .sort((a, b) => a.d - b.d)[0];
-      if (nearest) return { status: 'merged', camera: await this.applyVote(q, nearest.c, device, true) };
-
+      if (nearest) {
+        let camera = nearest.c;
+        if (mobile) camera = await this.recordReportPoint(q, camera, device, input);
+        return { status: 'merged', camera: await this.applyVote(q, camera, device, true) };
+      }
       const area = bboxAround(input.lat, input.lon, 5000);
       const recent = (await q(`SELECT COUNT(*)::int AS n FROM cameras WHERE verified = 0 AND created_at > $1
                                AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5`,
@@ -96,8 +116,36 @@ export class Store {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
         [randomBytes(12).toString('base64url'), input.lat, input.lon, input.type, input.direction, input.speedLimit,
           device.id, now, now + ttl, await this.seq(q)]);
+      if (mobile) await q('INSERT INTO reports(camera_id, device_id, lat, lon, at, heading) VALUES ($1, $2, $3, $4, $5, $6)',
+        [camera.id, device.id, input.lat, input.lon, now, input.heading ?? null]);
       return { status: 'created', camera: await this.applyVote(q, camera, device, true) };
     }));
+  }
+
+  /**
+   * Stores where this driver saw the mobile camera and moves the camera to the point that comes
+   * first along the route: the report furthest "upstream" in the direction of travel (the camera's
+   * direction, or the reporting drivers' heading). Not the earliest in time.
+   */
+  async recordReportPoint(q, camera, device, input) {
+    await q(`INSERT INTO reports(camera_id, device_id, lat, lon, at, heading) VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (camera_id, device_id) DO UPDATE SET lat = EXCLUDED.lat, lon = EXCLUDED.lon, at = EXCLUDED.at, heading = EXCLUDED.heading`,
+    [camera.id, device.id, input.lat, input.lon, this.now(), input.heading ?? null]);
+    const points = await q('SELECT lat, lon, at, heading FROM reports WHERE camera_id = $1 ORDER BY at', [camera.id]);
+    if (!points.length) return camera;
+    let best;
+    // Direction of travel: the camera's own, else the drivers' heading when they reported it.
+    const travel = camera.direction ?? points.find((p) => p.heading !== null && p.heading !== undefined)?.heading;
+    if (travel === null || travel === undefined) {
+      best = points[0]; // no direction known at all: keep the first report
+    } else {
+      const along = (p) => alongMetres(camera.lat, camera.lon, p.lat, p.lon, travel);
+      best = points.reduce((a, b) => (along(b) < along(a) ? b : a));
+    }
+    if (best.lat === camera.lat && best.lon === camera.lon) return camera;
+    const [moved] = await q(`UPDATE cameras SET lat = $1, lon = $2, seq = nextval('camera_seq') WHERE id = $3 RETURNING *`,
+      [best.lat, best.lon, camera.id]);
+    return moved;
   }
 
   /**
@@ -235,6 +283,7 @@ export class Store {
       await q("UPDATE cameras SET deleted = 1, seq = nextval('camera_seq') WHERE deleted = 0 AND expires_at <= $1", [now]);
       await q('DELETE FROM cameras WHERE deleted = 1 AND expires_at < $1', [now - 3 * 86400_000]);
       await q('DELETE FROM votes v WHERE NOT EXISTS (SELECT 1 FROM cameras c WHERE c.id = v.camera_id)');
+      await q('DELETE FROM reports r WHERE NOT EXISTS (SELECT 1 FROM cameras c WHERE c.id = r.camera_id)');
       await q('DELETE FROM nonces WHERE at < $1', [now - 2 * this.config.clockSkewMs]);
       // Forget devices idle for a year, but keep penalised ones so a bad score sticks.
       await q('DELETE FROM devices WHERE last_seen < $1 AND score >= 0', [now - 365 * 86400_000]);

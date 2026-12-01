@@ -126,10 +126,12 @@ class CameraSyncException(val status: Int, val code: String) : Exception("Camera
         set(value) { prefs.edit().putLong("clock_offset", value).apply() }
 
     suspend fun report(type: String, latitude: Double, longitude: Double, directionDegrees: Int?, speedLimitKmh: Int?,
-                       reporterLat: Double, reporterLon: Double): RemoteCamera {
+                       reporterLat: Double, reporterLon: Double, reporterHeading: Int? = null): RemoteCamera {
         val body = JSONObject().put("lat", latitude).put("lon", longitude).put("type", type)
             .put("direction", directionDegrees ?: JSONObject.NULL).put("speedLimit", speedLimitKmh ?: JSONObject.NULL)
             .put("reporterLat", reporterLat).put("reporterLon", reporterLon)
+            // Travel direction: the server places a mobile camera at the first reported point along the road.
+            .put("heading", reporterHeading ?: JSONObject.NULL)
         return RemoteCamera.from(signed("POST", "/v1/cameras", body).getJSONObject("camera"))
     }
 
