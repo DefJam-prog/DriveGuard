@@ -576,7 +576,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
      * Saves a camera locally and, when [shareFrom] (the phone's own position, which the server
      * checks against the camera point) is given, shares it with other drivers. Mobile cameras are
      * public after confirmations and last 6 h; fixed ones are public at once and stay under review
-     * until three other drivers confirm them.
+     * until five other drivers confirm them.
      */
     suspend fun add(latitude: Double, longitude: Double, type: String, directionDegrees: Int?, speedLimitKmh: Int?,
                     shareFrom: Pair<Double, Double>? = null, shareHeading: Int? = null): Long {

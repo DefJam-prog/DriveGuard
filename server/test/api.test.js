@@ -203,13 +203,13 @@ test('Play Integrity verdict checks', () => {
   assert.equal(checkVerdict({ ...good, appIntegrity: { appRecognitionVerdict: 'UNRECOGNIZED_VERSION' } }, 'n', { ...config, integrityAllowSideload: true }, now).ok, true);
 });
 
-test('fixed camera is public at once, permanent after 3 confirmations, hidden by denials', async () => {
+test('fixed camera is public at once, permanent after 5 confirmations, hidden by denials', async () => {
   const t = await setup();
   try {
     const a = await t.device();
     t.advance(31 * MIN);
     const others = [];
-    for (let i = 0; i < 5; i++) others.push(await t.device());
+    for (let i = 0; i < 7; i++) others.push(await t.device());
     t.advance(31 * MIN);
     const created = await a.call('POST', '/v1/cameras', report({ type: 'FIXED' }));
     assert.equal(created.status, 201);
@@ -218,15 +218,17 @@ test('fixed camera is public at once, permanent after 3 confirmations, hidden by
     assert.equal(feed.cameras[0].permanent, false);
     const id = created.json.camera.id;
     const vote = (d, present) => d.call('POST', `/v1/cameras/${id}/votes`, { present, reporterLat: spot.lat, reporterLon: spot.lon });
-    await vote(others[0], true);
-    await vote(others[1], true);
-    let last = await vote(others[2], true);
+    for (let i = 0; i < 4; i++) {
+      const r = await vote(others[i], true);
+      assert.equal(r.json.camera.permanent, false, 'not permanent before 5 confirmations');
+    }
+    let last = await vote(others[4], true);
     assert.equal(last.json.camera.permanent, true);
     assert.ok(last.json.camera.expiresAt > t.now() + 365 * 86400_000);
     assert.equal((await t.app.store.device(a.id)).score, 1);
     // Later reports that it is gone: 5 "no" against 4 "yes" hide it.
-    for (const d of [others[3], others[4]]) last = await vote(d, false);
-    assert.equal(last.json.camera.hidden, false, '2 no vs 4 yes keeps it');
+    for (const d of [others[5], others[6]]) last = await vote(d, false);
+    assert.equal(last.json.camera.hidden, false, '2 no vs 6 yes keeps it');
   } finally { await t.close(); }
 });
 

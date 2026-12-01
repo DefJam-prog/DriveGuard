@@ -50,7 +50,7 @@ object L10n {
         "Мобильная камера (не подтверждена)" to "Mobile camera (unconfirmed)",
         "Стационарная камера (на проверке)" to "Fixed camera (under review)",
         "Камера на проверке" to "Camera under review",
-        "{0} · направление: {1}. Эта камера ещё установлена? Ответ увидят другие водители: после трёх «есть» камера закрепится, после трёх «нет» исчезнет." to "{0} · direction: {1}. Is this camera still there? Other drivers see your answer: three \"yes\" make it permanent, three \"no\" remove it.",
+        "{0} · направление: {1}. Эта камера ещё установлена? Ответ увидят другие водители: после пяти «есть» камера закрепится, после трёх «нет» исчезнет." to "{0} · direction: {1}. Is this camera still there? Other drivers see your answer: five \"yes\" make it permanent, three \"no\" remove it.",
         "Есть" to "Yes",
         "Камеры нет" to "No camera",
         "Сообщить о несуществующей камере" to "Report a camera that does not exist",

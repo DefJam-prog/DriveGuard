@@ -30,7 +30,7 @@ export function loadConfig(overrides = {}) {
     minDenials: num('MIN_DENIALS', 2),
 
     // Fixed cameras: shown at once, permanent after this many confirmations by other devices.
-    fixedPermanentConfirmations: num('FIXED_PERMANENT_CONFIRMATIONS', 3),
+    fixedPermanentConfirmations: num('FIXED_PERMANENT_CONFIRMATIONS', 5),
     // "Camera does not exist" answers that hide a fixed or OSM camera (and must outnumber "still there").
     hideDenials: num('HIDE_DENIALS', 3),
     // An unconfirmed fixed camera (or an unresolved "camera does not exist" report) lives this long.

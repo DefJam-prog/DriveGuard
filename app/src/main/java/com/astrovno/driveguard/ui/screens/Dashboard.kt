@@ -373,7 +373,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                 AlertDialog(
                     onDismissRequest = {},
                     title = { Text(L10n.text("Камера на проверке"), fontSize = 24.sp) },
-                    text = { Text(L10n.text("{0} · направление: {1}. Эта камера ещё установлена? Ответ увидят другие водители: после трёх «есть» камера закрепится, после трёх «нет» исчезнет.", cameraDistance(trip, camera), directionLabel(camera.directionDegrees)), fontSize = 18.sp) },
+                    text = { Text(L10n.text("{0} · направление: {1}. Эта камера ещё установлена? Ответ увидят другие водители: после пяти «есть» камера закрепится, после трёх «нет» исчезнет.", cameraDistance(trip, camera), directionLabel(camera.directionDegrees)), fontSize = 18.sp) },
                     confirmButton = { TextButton(onClick = { onConfirmCamera(camera.id, true) }, modifier = Modifier.heightIn(min = 60.dp)) { Text(L10n.text("Есть"), fontSize = 18.sp) } },
                     dismissButton = { TextButton(onClick = { onConfirmCamera(camera.id, false) }, modifier = Modifier.heightIn(min = 60.dp)) { Text(L10n.text("Камеры нет"), color = DG.Danger, fontSize = 18.sp) } }
                 )
