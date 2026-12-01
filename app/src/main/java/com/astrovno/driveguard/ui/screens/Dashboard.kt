@@ -76,6 +76,9 @@ private data class TruckSignState(val type: EventType, val value: Double?)
         val stripeProgressState = remember { mutableFloatStateOf(0f) }
         val sceneryActive = trip.active && (trip.demo || trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale)
         var addCameraDialog by remember { mutableStateOf(false) }
+        // GPS position frozen when "Add camera" is pressed: the camera is saved exactly there,
+        // not where the car is when the dialog is confirmed.
+        var cameraAddFix by remember { mutableStateOf<Fix?>(null) }
         var cameraListDialog by remember { mutableStateOf(false) }
         var cameraMessage by remember { mutableStateOf<String?>(null) }
         var truckAddChoiceDialog by remember { mutableStateOf(false) }
@@ -222,7 +225,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                 trip.speedMps == null -> cameraMessage = L10n.text("Подождите точного GPS-измерения скорости и добавляйте камеру только после полной остановки.")
                 trip.speedMps * 3.6f > 3f && settings.germanyMode -> cameraMessage = L10n.text("Остановитесь в безопасном месте, чтобы добавить камеру в режиме Германии.")
                 !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()) -> cameraMessage = L10n.text("GPS-положение устарело или недостаточно точно.")
-                else -> addCameraDialog = true
+                else -> { cameraAddFix = fix; addCameraDialog = true }
             }
         }
         fun requestRestrictionAdd(kind: TruckRestrictionKind) {
@@ -235,7 +238,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             val action = floatingAction ?: return@LaunchedEffect
             if (!settings.initialized) return@LaunchedEffect
             when (action) {
-                FloatingWindowIntent.ADD_CAMERA -> addCameraDialog = true
+                FloatingWindowIntent.ADD_CAMERA -> { cameraAddFix = trip.location?.takeIf { trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale && TrackingRules.reliable(it, android.os.SystemClock.elapsedRealtimeNanos()) }; addCameraDialog = true }
                 FloatingWindowIntent.ADD_RESTRICTION -> if (settings.truck) restrictionChoiceDialog = true else cameraMessage = L10n.text("Добавление ограничения доступно в профиле грузового автомобиля.")
             }
             onFloatingActionHandled()
@@ -319,23 +322,26 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             onTopCues = onTopEdgeCues
         )
         if (addCameraDialog) {
+            val frozenHeading = cameraAddFix?.bearing?.takeIf { it.isFinite() }
             CameraAddDialog(
-                currentBearing = cameraHeading,
+                currentBearing = frozenHeading,
                 unit = settings.unit,
-                onDismiss = { addCameraDialog = false },
+                onDismiss = { addCameraDialog = false; cameraAddFix = null },
                 onReportMissing = {
-                    val fix = trip.location
+                    val fix = cameraAddFix ?: trip.location
                     if (fix == null || trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()))
                         cameraMessage = L10n.text("Ожидается точное GPS-положение. Сообщить о камере можно, когда GPS подключится.")
-                    else { addCameraDialog = false; onReportMissingCamera(fix.latitude, fix.longitude) { cameraMessage = it } }
+                    else { addCameraDialog = false; cameraAddFix = null; onReportMissingCamera(fix.latitude, fix.longitude) { cameraMessage = it } }
                 },
                 onSave = { type, direction, speedLimit ->
-                    val fix = trip.location
+                    // The position frozen when the button was pressed; checked for freshness at that moment.
+                    val frozen = cameraAddFix
+                    val fix = frozen ?: trip.location
                     when {
-                        fix == null || trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()) -> cameraMessage = L10n.text("Ожидается точное GPS-положение. Камеру можно сохранить, когда GPS подключится.")
+                        fix == null || frozen == null && (trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos())) -> cameraMessage = L10n.text("Ожидается точное GPS-положение. Камеру можно сохранить, когда GPS подключится.")
                         trip.speedMps == null -> cameraMessage = L10n.text("Подождите точного GPS-измерения скорости и добавляйте камеру только после полной остановки.")
                         trip.speedMps * 3.6f > 3f && settings.germanyMode -> cameraMessage = L10n.text("Остановитесь в безопасном месте, чтобы добавить камеру в режиме Германии.")
-                        else -> { onAddCamera(fix.latitude, fix.longitude, type, cameraDirectionDegrees(direction, cameraHeading), speedLimit); addCameraDialog = false }
+                        else -> { onAddCamera(fix.latitude, fix.longitude, type, cameraDirectionDegrees(direction, fix.bearing?.takeIf { it.isFinite() }), speedLimit); addCameraDialog = false; cameraAddFix = null }
                     }
                 }
             )
