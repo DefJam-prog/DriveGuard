@@ -47,6 +47,8 @@ import kotlinx.coroutines.delay
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.rgb(8,15,22)))
         if(Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        // The screen stays on while DriveGuard is open in the foreground (the flag has no effect once it is hidden).
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         floatingWindowAction.value = intent?.getStringExtra(FloatingWindowIntent.EXTRA_ACTION)
         setContent {
             val themeSettings by model.settings.collectAsStateWithLifecycle()

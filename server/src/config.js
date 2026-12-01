@@ -23,9 +23,9 @@ export function loadConfig(overrides = {}) {
     // Temporary (mobile) cameras.
     cameraTtlMs: num('CAMERA_TTL_MS', 6 * 3600_000),
     cameraMaxLifetimeMs: num('CAMERA_MAX_LIFETIME_MS', 24 * 3600_000),
-    // A camera is shown to everybody once this many distinct trusted devices confirmed it
-    // (the reporter counts as the first confirmation).
-    minConfirmations: num('MIN_CONFIRMATIONS', 2),
+    // Mobile cameras are shown at once; drivers are asked until this many other trusted devices
+    // confirmed it (repeat answers from one device count once).
+    minConfirmations: num('MIN_CONFIRMATIONS', 3),
     // "No camera here" votes needed to remove a camera (and they must outnumber confirmations).
     minDenials: num('MIN_DENIALS', 2),
 

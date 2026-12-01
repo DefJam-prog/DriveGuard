@@ -208,7 +208,8 @@ export class Store {
     let { expires_at: expires, verified, permanent, hidden, deleted } = camera;
     if (camera.type === 'MOBILE') {
       if (present) expires = Math.min(Math.max(expires, now + c.cameraTtlMs), camera.created_at + c.cameraMaxLifetimeMs);
-      if (yes >= c.minConfirmations) verified = 1;
+      // Shown at once; confirmed (no longer asked about) after MIN_CONFIRMATIONS other drivers.
+      if (othersYes >= c.minConfirmations) verified = 1;
       if (contested) deleted = 1;
     } else if (camera.type === 'FIXED') {
       if (othersYes >= c.fixedPermanentConfirmations) { permanent = 1; verified = 1; expires = FOREVER; }
@@ -249,7 +250,7 @@ export class Store {
     return this.lock.run(async () => {
       const size = this.config.syncPageSize;
       const rows = await this.db.query(
-        `SELECT * FROM cameras WHERE seq > $1 AND (verified = 1 OR type <> 'MOBILE' OR deleted = 1)
+        `SELECT * FROM cameras WHERE seq > $1
          AND lat BETWEEN $2 AND $3 AND lon BETWEEN $4 AND $5 ORDER BY seq LIMIT $6`,
         [since, box.south, box.north, box.west, box.east, size + 1]);
       const more = rows.length > size;

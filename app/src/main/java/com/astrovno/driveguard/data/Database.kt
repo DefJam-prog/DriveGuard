@@ -115,6 +115,7 @@ data class OsmTruckRestrictionEntity(
     @Query("DELETE FROM speed_cameras WHERE osmId IS NOT NULL AND bundledOsm = 0 AND hidden = 0 AND remoteId IS NULL AND (latitude < :south OR latitude > :north OR longitude < :west OR longitude > :east)")
     suspend fun trimOsmCache(south: Double, west: Double, north: Double, east: Double)
     @Query("DELETE FROM speed_cameras WHERE id = :id") suspend fun delete(id: Long)
+    @Query("DELETE FROM speed_cameras WHERE bundledOsm = 1 AND remoteId IS NULL AND hidden = 0") suspend fun deleteBundledForReimport()
     @Query("DELETE FROM speed_cameras WHERE expiresAt IS NOT NULL AND expiresAt <= :now") suspend fun expire(now: Long)
     @Query("UPDATE speed_cameras SET expiresAt = :expiresAt WHERE id = :id AND type = 'MOBILE'") suspend fun confirm(id: Long, expiresAt: Long): Int
     @Query("SELECT * FROM speed_cameras WHERE id = :id LIMIT 1") suspend fun find(id: Long): SpeedCameraEntity?
@@ -408,9 +409,12 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
     }
     private suspend fun importBundledOsmSnapshotOnce() = withContext(Dispatchers.IO) {
         val prefs = contextPrefs()
-        val snapshotVersion = "2026-11-25T13:09:00Z"
+        // Bump when the snapshot or its parsing changes (v2: country speed codes, mph, ranges).
+        val snapshotVersion = "2026-11-25T13:09:00Z+maxspeed-v2"
         if (prefs.getString("snapshot_version", null) == snapshotVersion) return@withContext
         try {
+            // Re-import bundled rows so their fields are parsed again; keep ones under review or hidden.
+            if (prefs.getString("snapshot_version", null) != null) dao.deleteBundledForReimport()
             // Stream the 16 MB snapshot instead of loading it into a String/JSONObject tree.
             val timestamp = System.currentTimeMillis()
             val batch = ArrayList<SpeedCameraEntity>(OSM_IMPORT_BATCH_SIZE)
@@ -467,7 +471,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
                         if (highway != "speed_camera") continue
                         val osmId = (propertyId ?: featureId)?.substringAfterLast('/')?.toLongOrNull()?.takeIf { it > 0L } ?: continue
                         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
-                        val speed = maxspeed.orEmpty().trim().substringBefore(' ').toIntOrNull()?.takeIf { it in 10..200 }
+                        val speed = MaxSpeed.parse(maxspeed)
                         batch += SpeedCameraEntity(latitude = lat, longitude = lon, type = "FIXED", directionDegrees = parseOsmDirection(direction.orEmpty()),
                             createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = osmId, bundledOsm = true)
                         if (batch.size >= OSM_IMPORT_BATCH_SIZE) {
@@ -539,7 +543,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             val lon = element.optDouble("lon", Double.NaN)
             if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
             val tags = element.optJSONObject("tags") ?: org.json.JSONObject()
-            val speed = tags.optString("maxspeed").trim().substringBefore(' ').toIntOrNull()?.takeIf { it in 10..200 }
+            val speed = MaxSpeed.parse(tags.optString("maxspeed"))
             val direction = parseOsmDirection(tags.optString("direction"))
             batch += SpeedCameraEntity(latitude = lat, longitude = lon, type = "FIXED", directionDegrees = direction,
                 createdAt = timestamp, expiresAt = null, speedLimitKmh = speed, osmId = id)
@@ -586,8 +590,6 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
         if (shareFrom != null) cleanupScope.launch {
             runCatching {
                 val remote = sync.report(type, latitude, longitude, directionDegrees, speedLimitKmh, shareFrom.first, shareFrom.second, shareHeading)
-                // Our own camera: never ask us whether it is still there.
-                sync.rememberAnswer(remote.id, true)
                 // The server may merge the report into a camera we already have from sync.
                 if (dao.findRemote(remote.id) != null) dao.delete(id) else dao.setRemoteId(id, remote.id)
             }.onFailure { android.util.Log.w("DriveGuard", "Camera report not shared", it) }
@@ -679,8 +681,8 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             // Review closed or expired: the OSM camera is a normal camera again.
             if (remote.deleted || remote.expiresAt <= now) { dao.clearOsmReview(remote.id); return }
             dao.findOsm(osmId) ?: return
-            // Asked until we answer; hidden when the review hid it or we said it is gone.
-            dao.setOsmReview(osmId, remote.id, verified = answer != null, hidden = remote.hidden || answer == false)
+            // Asked on every pass while the review is open; hidden when the review hid it or we said it is gone.
+            dao.setOsmReview(osmId, remote.id, verified = false, hidden = remote.hidden || answer == false)
             return
         }
         if (remote.deleted || remote.hidden || remote.expiresAt <= now) { dao.deleteRemote(remote.id); return }
@@ -689,14 +691,14 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
         val direction = remote.directionDegrees?.takeIf { it in 0..359 }
         val speed = remote.speedLimitKmh?.takeIf { it in 10..200 }
         val fixed = remote.type == "FIXED"
-        // Fixed cameras stay under review (drivers are asked) until permanent and undisputed.
-        val settled = if (fixed) remote.permanent && remote.denials == 0 else remote.verified
-        val verified = settled || answer == true
+        // Drivers (the reporter too) are asked on every pass until the camera is settled: a fixed one
+        // permanent and undisputed, a mobile one confirmed by enough other drivers. The server counts
+        // repeat answers from one device once.
+        val verified = if (fixed) remote.permanent && remote.denials == 0 else remote.verified
         val expiresAt = if (fixed && remote.permanent) null else remote.expiresAt
         val existing = dao.findRemote(remote.id)
         if (existing != null) {
-            dao.updateRemote(remote.id, remote.latitude, remote.longitude, direction, speed, expiresAt,
-                verified || (!fixed && existing.verified))
+            dao.updateRemote(remote.id, remote.latitude, remote.longitude, direction, speed, expiresAt, verified)
         } else {
             dao.insertOsm(listOf(SpeedCameraEntity(latitude = remote.latitude, longitude = remote.longitude,
                 type = if (fixed) "FIXED" else "MOBILE", directionDegrees = direction, createdAt = remote.createdAt,

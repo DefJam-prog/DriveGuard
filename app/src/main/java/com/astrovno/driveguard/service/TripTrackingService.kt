@@ -133,7 +133,7 @@ import java.util.Locale
         val (title, content) = notificationText(trip)
         val builder = NotificationCompat.Builder(this,"trip").setSmallIcon(com.astrovno.driveguard.R.drawable.ic_notification)
             .setContentTitle(title).setContentText(content).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(0,L10n.text("Завершить"),stop)
+            .addAction(0,L10n.text("Завершить поездку"),stop)
         if (trip.active && trip.startedAt > 0L) builder.setShowWhen(true).setUsesChronometer(true).setWhen(trip.startedAt)
         if(promptId != null) {
             val yes = PendingIntent.getService(this, (promptId * 2).toInt(), Intent(this,TripTrackingService::class.java).setAction("CAMERA_YES:$promptId"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -149,7 +149,17 @@ import java.util.Locale
             if(cameraId != null) session.confirmCameraPresence(cameraId, cameraAction.groupValues[1] == "YES")
             return START_NOT_STICKY
         }
-        if(intent?.action == "STOP") { stopping = true; overlay.hide(); session.stop { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }; return START_NOT_STICKY }
+        if(intent?.action == "STOP") {
+            // "Завершить поездку" in the notification: save the trip, then close the whole app.
+            stopping = true; overlay.hide()
+            session.stop {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                runCatching { getSystemService(ActivityManager::class.java).appTasks.forEach { it.finishAndRemoveTask() } }
+                stopSelf()
+                scope.launch { delay(500); android.os.Process.killProcess(android.os.Process.myPid()) }
+            }
+            return START_NOT_STICKY
+        }
         try {
             ServiceCompat.startForeground(this,1001,notification(session.state.value), if(Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0)
             session.start(intent?.getBooleanExtra("demo", false) == true)

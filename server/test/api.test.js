@@ -54,7 +54,7 @@ async function setup(overrides = {}) {
 const spot = { lat: 52.52, lon: 13.405 };
 const report = (extra = {}) => ({ ...spot, type: 'MOBILE', direction: 90, speedLimit: 50, reporterLat: 52.5205, reporterLon: 13.405, ...extra });
 
-test('report needs a second device before it is public, then syncs', async () => {
+test('mobile report is public at once and confirmed after three other drivers', async () => {
   const t = await setup();
   try {
     const a = await t.device();
@@ -66,14 +66,18 @@ test('report needs a second device before it is public, then syncs', async () =>
     assert.equal(created.json.camera.verified, false);
 
     let feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
-    assert.equal(feed.cameras.length, 0, 'unconfirmed camera must not be public');
+    assert.equal(feed.cameras.length, 1, 'shown to everybody right after the first report');
+    assert.equal(feed.cameras[0].verified, false);
 
     const pending = await b.call('GET', `/v1/cameras/pending?lat=${spot.lat}&lon=${spot.lon}`);
     assert.equal(pending.json.cameras.length, 1);
 
     const vote = await b.call('POST', `/v1/cameras/${created.json.camera.id}/votes`, { present: true, reporterLat: spot.lat, reporterLon: spot.lon });
     assert.equal(vote.status, 200);
-    assert.equal(vote.json.camera.verified, true);
+    assert.equal(vote.json.camera.verified, false, 'one other driver is not enough');
+    // The same driver confirming again still counts once.
+    const again = await b.call('POST', `/v1/cameras/${created.json.camera.id}/votes`, { present: true, reporterLat: spot.lat, reporterLon: spot.lon });
+    assert.equal(again.json.camera.confirmations, 2);
 
     feed = await (await fetch(`${t.base}/v1/cameras?since=0`)).json();
     assert.equal(feed.cameras.length, 1);
@@ -112,7 +116,7 @@ test('nearby duplicate report merges into the existing camera', async () => {
     const second = await b.call('POST', '/v1/cameras', report({ lat: spot.lat + 0.0002 }));
     assert.equal(second.json.status, 'merged');
     assert.equal(second.json.camera.id, first.json.camera.id);
-    assert.equal(second.json.camera.verified, true);
+    assert.equal(second.json.camera.confirmations, 2);
   } finally { await t.close(); }
 });
 

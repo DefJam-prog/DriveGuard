@@ -817,7 +817,8 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
 })
 
 @Composable private fun CameraAddDialog(currentBearing: Float?, unit: SpeedUnit, onDismiss: () -> Unit, onReportMissing: () -> Unit, onSave: (CameraKind, CameraDirectionChoice, Int?) -> Unit) {
-    var type by remember { mutableStateOf(CameraKind.FIXED) }
+    // Mobile is the default: most cameras drivers mark on the road are temporary.
+    var type by remember { mutableStateOf(CameraKind.MOBILE) }
     val directions = CameraDirectionChoice.entries
     var selectedDirection by remember { mutableStateOf(CameraDirectionChoice.BOTH) }
     var selectedSpeedLimit by remember { mutableStateOf<Int?>(null) }
