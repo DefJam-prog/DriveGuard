@@ -11,7 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
-@HiltViewModel class DriveGuardViewModel @Inject constructor(val session: TripSessionManager, private val preferences: SettingsRepository, private val historyRepository: HistoryRepository, private val cameraRepository: SpeedCameraRepository, private val truckRestrictionRepository: TruckRestrictionRepository, private val osmTruckRestrictionRepository: OsmTruckRestrictionRepository, private val cameraSync: CameraSyncClient) : ViewModel() {
+@HiltViewModel class DriveGuardViewModel @Inject constructor(val session: TripSessionManager, private val preferences: SettingsRepository, private val historyRepository: HistoryRepository, private val cameraRepository: SpeedCameraRepository, private val truckRestrictionRepository: TruckRestrictionRepository, private val osmTruckRestrictionRepository: OsmTruckRestrictionRepository, private val cameraSync: CameraSyncClient, private val roadTemperatureClient: RoadTemperatureClient) : ViewModel() {
     val trip = session.state
     val settings = session.settings
     val trips = historyRepository.trips.catch { session.error(L10n.text("Не удалось загрузить историю")); emit(emptyList()) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -130,6 +130,25 @@ import kotlinx.coroutines.launch
         flow { while (true) { emit(cameraSync.ping()); kotlinx.coroutines.delay(30_000) } }
     ).distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    /**
+     * Estimated road surface temperature for the bubble next to the speedometer (Open-Meteo via the
+     * DriveGuard server). Refetched every 10 min and when the driver enters another ~11 km grid cell;
+     * the previous value stays on screen while the new cell loads. null hides the bubble.
+     */
+    private var lastRoadTemperature: RoadTemperature? = null
+    val roadTemperature: StateFlow<RoadTemperature?> = session.state
+        .map { state -> state.location?.let { RoadTemperatureProtocol.cell(it.latitude, it.longitude) } }
+        .filterNotNull()
+        .distinctUntilChanged()
+        .flatMapLatest { cell -> flow {
+            while (true) {
+                roadTemperatureClient.fetch(cell)?.let { lastRoadTemperature = it }
+                emit(lastRoadTemperature?.takeIf { RoadTemperatureProtocol.isFresh(it, System.currentTimeMillis()) })
+                kotlinx.coroutines.delay(if (lastRoadTemperature == null) 2 * 60_000L else RoadTemperatureProtocol.REFRESH_MS)
+            }
+        } }
+        .catch { emit(null) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
     fun addTruckRestriction(latitude: Double, longitude: Double, type: TruckRestrictionKind, value: Double) {
         viewModelScope.launch { runCatching { truckRestrictionRepository.add(latitude, longitude, type, value) }
             .onFailure { session.error(L10n.text("Не удалось сохранить ограничение грузовика")) } }

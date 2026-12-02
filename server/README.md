@@ -34,7 +34,19 @@ X-DG-Signature: base64 DER ECDSA-SHA256 over
 | GET | `/v1/cameras/pending?lat=&lon=` | yes | unconfirmed cameras within 5 km, for confirmation |
 | GET | `/v1/cameras?since=&south=&west=&north=&east=` | no | change feed of confirmed cameras and deletions; `cursor` is the next `since` |
 | POST | `/v1/disputes` | yes | `{osmId, lat, lon, reporterLat, reporterLon}` "this OSM camera does not exist" (opens/joins a review) |
+| GET | `/v1/road-temperature?lat=&lon=` | no | estimated road surface temperature (see below) |
 | GET | `/health` | no | liveness |
+
+### Road surface temperature
+
+`GET /v1/road-temperature?lat=&lon=` returns `{surfaceC, airC, fetchedAt, cell, source, estimate, attribution}`
+for the 0.1° grid cell (~11 km) around the point, or 503 `no_data`. The value is Open-Meteo's
+`soil_temperature_0cm` (the weather model's ground-surface temperature), **not a road sensor reading**.
+Open-Meteo's free API is non-commercial, 10,000 calls/day, data under CC BY 4.0 (credit
+"Open-Meteo.com" next to the value). The server caches each cell for 15 min (`ROAD_TEMP_TTL_MS`),
+shares one upstream call between concurrent requests, serves values up to 90 min old if Open-Meteo
+fails (`ROAD_TEMP_STALE_MS`) and makes at most `ROAD_TEMP_UPSTREAM_HOUR` (300) upstream calls per hour.
+Coordinates are not stored. Clients: 10 requests/min per IP (`RL_ROAD_TEMP_IP_MIN`).
 
 ## Camera types
 

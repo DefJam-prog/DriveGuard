@@ -5,6 +5,7 @@ import {
   DEVICE_ID_RE, NONCE_RE, canonicalString, deviceIdFor, integrityNonceFor, parsePublicKey, verifySignature,
 } from './auth.js';
 import { RateLimiter } from './ratelimit.js';
+import { RoadTemperatureService } from './roadtemp.js';
 import { Store, distanceM, publicCamera } from './store.js';
 
 class HttpError extends Error {
@@ -23,8 +24,9 @@ function loadSalt(dataDir) {
   return Buffer.from(readFileSync(file, 'utf8').trim(), 'hex');
 }
 
-export function createApp({ db, config, integrity, now = () => Date.now(), log = console }) {
+export function createApp({ db, config, integrity, now = () => Date.now(), log = console, fetchFn = globalThis.fetch }) {
   const store = new Store(db, config, now);
+  const roadTemp = new RoadTemperatureService({ config, now, fetchFn, log });
   const limiter = new RateLimiter(now);
   const salt = loadSalt(config.dataDir);
   const ipHash = (ip) => createHash('sha256').update(salt).update(ip).digest('hex').slice(0, 32);
@@ -203,11 +205,25 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     return [200, { cameras: result.cameras.map(publicCamera), cursor: result.cursor, more: result.more, serverTime: now() }];
   }
 
+  /** Public, unsigned: estimated road surface temperature around a point (no data is stored). */
+  async function roadTemperature(url, ip) {
+    limit(`rt:${ip}`, config.limits.roadTempIpMin);
+    const pLat = Number(url.searchParams.get('lat'));
+    const pLon = Number(url.searchParams.get('lon'));
+    if (url.searchParams.get('lat') === null || url.searchParams.get('lon') === null || !lat(pLat) || !lon(pLon)) {
+      throw new HttpError(400, 'bad_coordinates');
+    }
+    const value = await roadTemp.get(pLat, pLon);
+    if (!value) throw new HttpError(503, 'no_data', { retryAfter: 300 });
+    return [200, value];
+  }
+
   async function route(req, url, ip) {
     const path = url.pathname;
     if (req.method === 'GET' && path === '/health') return [200, { ok: true }];
     if (req.method === 'GET' && path === '/v1/cameras') return sync(url, ip);
     if (req.method === 'GET' && path === '/v1/cameras/pending') return pending(req, url);
+    if (req.method === 'GET' && path === '/v1/road-temperature') return roadTemperature(url, ip);
     if (req.method === 'POST') {
       const type = String(req.headers['content-type'] || '').split(';')[0].trim();
       if (type !== 'application/json') throw new HttpError(415, 'json_only');
@@ -252,5 +268,5 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     res.end(text);
   }
 
-  return { handle, store, limiter };
+  return { handle, store, limiter, roadTemp };
 }

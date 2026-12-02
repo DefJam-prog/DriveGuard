@@ -62,6 +62,8 @@ private data class TruckSignState(val type: EventType, val value: Double?)
     onCameraApproachDetails: (Float?, Int?, Int?) -> Unit = { _, _, _ -> },
     /** Connection lamp above the speedometer: lit while the DriveGuard server answers. */
     serverOnline: Boolean = false,
+    /** Estimated road surface temperature for the bubble right of the speed; null hides it. */
+    roadTemperature: com.astrovno.driveguard.data.RoadTemperature? = null,
     /** "Report a camera that does not exist" at (lat, lon); the callback receives the message to show. */
     onReportMissingCamera: (Double, Double, (String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
@@ -207,7 +209,15 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                     verticalArrangement = Arrangement.spacedBy(if (driving) 5.dp else 12.dp)
                 ) {
                     ServerLamp(serverOnline)
-                    SpeedDisplay(trip.speedMps, settings.unit, Modifier.fillMaxWidth(), danger = settings.speedThresholdKmh > 0 && (trip.speedMps ?: 0f) * 3.6f > settings.speedThresholdKmh, driving = driving, maxFontSp = if(compactLayout) 88f * speedScale / LocalDensity.current.fontScale else null, digitScale = 1.12f)
+                    Box(Modifier.fillMaxWidth()) {
+                        // While the bubble is shown, equal space is kept on both sides so the speed stays
+                        // centred and three-digit speeds never run under the bubble.
+                        val bubbleSpace = if (roadTemperature != null) RoadTemperatureBubbleWidth + 4.dp else 0.dp
+                        SpeedDisplay(trip.speedMps, settings.unit, Modifier.fillMaxWidth().padding(horizontal = bubbleSpace), danger = settings.speedThresholdKmh > 0 && (trip.speedMps ?: 0f) * 3.6f > settings.speedThresholdKmh, driving = driving, maxFontSp = if(compactLayout) 88f * speedScale / LocalDensity.current.fontScale else null, digitScale = 1.12f)
+                        roadTemperature?.let {
+                            RoadTemperatureBubble(it, fahrenheit = settings.unit == SpeedUnit.MPH, modifier = Modifier.align(Alignment.CenterEnd))
+                        }
+                    }
                     val shownLimit = approach?.camera?.speedLimitKmh ?: trip.limitKmh
                     val signSize = if(compactLayout) (72f * speedScale).dp else if(driving) 104.dp else 78.dp
                     SpeedAndTruckSigns(
@@ -1038,6 +1048,49 @@ private fun cameraDistance(trip: TripDashboardUiState, camera: SpeedCameraUiMode
         Modifier.size(10.dp).clip(androidx.compose.foundation.shape.CircleShape)
             .background(if (online) Color(0xFF34C759) else DG.Outline.copy(alpha = .5f))
             .semantics { contentDescription = L10n.text(if (online) "Сервер на связи" else "Офлайн-режим") }
+    )
+}
+private val RoadTemperatureBubbleWidth = 58.dp
+
+/**
+ * Small bubble right of the speed: estimated road surface temperature (Open-Meteo model value for
+ * the ~10 km area, not a road sensor). Blue with a snowflake when ice is possible. Tap for details
+ * and the data source.
+ */
+@Composable private fun RoadTemperatureBubble(value: com.astrovno.driveguard.data.RoadTemperature, fahrenheit: Boolean, modifier: Modifier = Modifier) {
+    val protocol = com.astrovno.driveguard.data.RoadTemperatureProtocol
+    val ice = value.surfaceC <= protocol.ICE_RISK_C
+    val iceColor = Color(0xFF4FC3F7)
+    val label = protocol.label(value.surfaceC, fahrenheit)
+    var details by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier.width(RoadTemperatureBubbleWidth).clip(shape)
+            .background(if (ice) iceColor.copy(alpha = .16f) else DG.Surface.copy(alpha = .92f))
+            .border(1.5.dp, if (ice) iceColor else DG.Outline, shape)
+            .clickable { details = true }
+            .padding(vertical = 6.dp)
+            .semantics { contentDescription = L10n.text("Температура дороги, оценка: {0}", label) },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (ice) Icon(Icons.Outlined.AcUnit, null, tint = iceColor, modifier = Modifier.size(11.dp).padding(end = 1.dp))
+            Text(L10n.text("дорога"), color = DG.Secondary, fontSize = 10.sp, maxLines = 1)
+        }
+        Text(label, color = if (ice) iceColor else DG.Text, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+    }
+    if (details) AlertDialog(
+        onDismissRequest = { details = false },
+        confirmButton = { TextButton(onClick = { details = false }) { Text(L10n.text("Понятно")) } },
+        title = { Text(L10n.text("Температура дороги ≈ {0}", label)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                value.airC?.let { Text(L10n.text("Воздух: {0}", protocol.label(it, fahrenheit))) }
+                Text(L10n.text("Это оценка погодной модели для района около 10 км (температура поверхности земли), а не датчик в асфальте. Мосты и тень бывают холоднее, асфальт на солнце — теплее."))
+                if (ice) Text(L10n.text("Возможен гололёд."), color = iceColor, fontWeight = FontWeight.Bold)
+                Text(L10n.text("Данные: Open-Meteo.com (CC BY 4.0)"), color = DG.Secondary, fontSize = 12.sp)
+            }
+        }
     )
 }
 /** Speed limit for trucks: the usual round sign with a small truck badge above it. */

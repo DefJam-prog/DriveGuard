@@ -84,8 +84,16 @@ export function loadConfig(overrides = {}) {
       voteIpHour: [num('RL_VOTE_IP_HOUR', 300), 3600_000],
       pendingDeviceHour: [num('RL_PENDING_DEVICE_HOUR', 120), 3600_000],
       syncIpMin: [num('RL_SYNC_IP_MIN', 30), 60_000],
+      roadTempIpMin: [num('RL_ROAD_TEMP_IP_MIN', 10), 60_000],
     },
     syncPageSize: num('SYNC_PAGE_SIZE', 500),
+
+    // Road surface temperature (see src/roadtemp.js). Open-Meteo's free API allows 10,000 calls a day.
+    openMeteoUrl: str('OPEN_METEO_URL', 'https://api.open-meteo.com/v1/forecast'),
+    roadTempTtlMs: num('ROAD_TEMP_TTL_MS', 15 * 60_000),
+    roadTempStaleMs: num('ROAD_TEMP_STALE_MS', 90 * 60_000),
+    roadTempUpstreamPerHour: num('ROAD_TEMP_UPSTREAM_HOUR', 300),
+    roadTempMaxCells: num('ROAD_TEMP_MAX_CELLS', 20_000),
     ...overrides,
   };
 }
