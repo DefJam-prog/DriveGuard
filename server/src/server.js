@@ -19,12 +19,12 @@ server.requestTimeout = 15_000;
 server.keepAliveTimeout = 5_000;
 server.maxRequestsPerSocket = 200;
 
-const maintain = () => app.store.maintain().then(() => app.limiter.sweep()).catch((e) => console.error('maintenance failed', e));
+const maintain = () => app.store.maintain().then(() => { app.limiter.sweep(); app.traffic.sweep(); }).catch((e) => console.error('maintenance failed', e));
 const maintenance = setInterval(maintain, 60_000);
 await maintain();
 
 server.listen(config.port, config.host, () => {
-  console.log(`driveguard-api listening on http://${config.host}:${config.port} (postgres, integrity: ${config.integrityMode})`);
+  console.log(`driveguard-api listening on http://${config.host}:${config.port} (postgres, integrity: ${config.integrityMode}, traffic: ${config.trafficEnabled ? `on, ${config.trafficMasterDevices.size} master device(s)` : 'off'})`);
 });
 
 function shutdown() {

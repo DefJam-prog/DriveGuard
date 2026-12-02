@@ -72,6 +72,40 @@ export function loadConfig(overrides = {}) {
     // MEETS_DEVICE_INTEGRITY by default; set to MEETS_BASIC_INTEGRITY to be more lenient.
     integrityDeviceVerdict: str('INTEGRITY_DEVICE_VERDICT', 'MEETS_DEVICE_INTEGRITY'),
 
+    // Traffic jams (TEST MODE, see src/traffic.js). Everything is kept in memory only.
+    trafficEnabled: str('TRAFFIC_ENABLED', '1') === '1',
+    // Device ids (32 hex chars, shown in the app under Settings -> About) that may see the heatmap.
+    // Comma separated. Kept in .env on the server, never in the app or the repository.
+    trafficMasterDevices: new Set(str('TRAFFIC_MASTER_DEVICES', '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)),
+    trafficCellM: num('TRAFFIC_CELL_M', 150),
+    // Samples older than this no longer count.
+    trafficWindowMs: num('TRAFFIC_WINDOW_MS', 5 * 60_000),
+    // Distinct slow devices needed in one segment (cell + direction) to call it a jam.
+    trafficMinDevices: num('TRAFFIC_MIN_DEVICES', 2),
+    // ...and at least this share of the devices there must be slow.
+    trafficSlowShare: num('TRAFFIC_SLOW_SHARE', 0.6),
+    // "Slow" = below limit * ratio, clamped to [min, max]; without a known limit: the fallback.
+    //   30 -> 12, 50 -> 20, 70 -> 28, 100 -> 40, 130 -> 50 km/h.
+    trafficSlowRatio: num('TRAFFIC_SLOW_RATIO', 0.4),
+    trafficSlowMinKmh: num('TRAFFIC_SLOW_MIN_KMH', 10),
+    trafficSlowMaxKmh: num('TRAFFIC_SLOW_MAX_KMH', 50),
+    trafficFallbackKmh: num('TRAFFIC_FALLBACK_KMH', 20),
+    // A jam without any slow report for this long is considered gone.
+    trafficJamTtlMs: num('TRAFFIC_JAM_TTL_MS', 10 * 60_000),
+    // A cleared jam fades out of the heatmap over this time.
+    trafficFadeMs: num('TRAFFIC_FADE_MS', 5 * 60_000),
+    // Warnings: same rules as the camera alert (1 km ahead, forgotten beyond 2 km).
+    trafficWarnRadiusM: num('TRAFFIC_WARN_RADIUS_M', 1000),
+    trafficRearmDistanceM: num('TRAFFIC_REARM_DISTANCE_M', 2000),
+    trafficAheadAngleDeg: num('TRAFFIC_AHEAD_ANGLE_DEG', 60),
+    trafficDirectionToleranceDeg: num('TRAFFIC_DIRECTION_TOLERANCE_DEG', 45),
+    trafficMaxWarnings: num('TRAFFIC_MAX_WARNINGS', 3),
+    trafficWarnedTtlMs: num('TRAFFIC_WARNED_TTL_MS', 30 * 60_000),
+    // Heatmap cells with fewer devices are hidden (1 = show every reported segment, for testing).
+    trafficHeatmapMinDevices: num('TRAFFIC_HEATMAP_MIN_DEVICES', 1),
+    trafficHeatmapMaxCells: num('TRAFFIC_HEATMAP_MAX_CELLS', 5000),
+    trafficMaxSegments: num('TRAFFIC_MAX_SEGMENTS', 200_000),
+
     // Rate limits: [count, windowMs].
     limits: {
       ipAll: [num('RL_IP_PER_MIN', 120), 60_000],
@@ -85,6 +119,8 @@ export function loadConfig(overrides = {}) {
       pendingDeviceHour: [num('RL_PENDING_DEVICE_HOUR', 120), 3600_000],
       syncIpMin: [num('RL_SYNC_IP_MIN', 30), 60_000],
       roadTempIpMin: [num('RL_ROAD_TEMP_IP_MIN', 10), 60_000],
+      trafficDeviceMin: [num('RL_TRAFFIC_DEVICE_MIN', 12), 60_000],
+      heatmapDeviceMin: [num('RL_HEATMAP_DEVICE_MIN', 20), 60_000],
     },
     syncPageSize: num('SYNC_PAGE_SIZE', 500),
 

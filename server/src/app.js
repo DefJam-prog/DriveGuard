@@ -7,6 +7,7 @@ import {
 import { RateLimiter } from './ratelimit.js';
 import { RoadTemperatureService } from './roadtemp.js';
 import { Store, distanceM, publicCamera } from './store.js';
+import { TrafficStore } from './traffic.js';
 
 class HttpError extends Error {
   constructor(status, code, extra = {}) { super(code); this.status = status; this.code = code; this.extra = extra; }
@@ -27,6 +28,7 @@ function loadSalt(dataDir) {
 export function createApp({ db, config, integrity, now = () => Date.now(), log = console, fetchFn = globalThis.fetch }) {
   const store = new Store(db, config, now);
   const roadTemp = new RoadTemperatureService({ config, now, fetchFn, log });
+  const traffic = new TrafficStore(config, now);
   const limiter = new RateLimiter(now);
   const salt = loadSalt(config.dataDir);
   const ipHash = (ip) => createHash('sha256').update(salt).update(ip).digest('hex').slice(0, 32);
@@ -218,18 +220,53 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     return [200, value];
   }
 
+  /** TEST MODE traffic: one speed sample in, warnings and "all clear" for this driver out. */
+  async function trafficSample(req, url) {
+    if (!config.trafficEnabled) throw new HttpError(404, 'not_found');
+    const raw = await readBody(req);
+    const { device } = await authenticate(req, url, raw);
+    const body = parseJson(raw);
+    limit(`traffic:${device.id}`, config.limits.trafficDeviceMin);
+    const [sLat, sLon] = readCoords(body, 'lat', 'lon');
+    if (!isNum(body.speedKmh) || body.speedKmh < 0 || body.speedKmh > 300) throw new HttpError(400, 'bad_speed');
+    if (!optInt(body.heading, 0, 359)) throw new HttpError(400, 'bad_heading');
+    if (!optInt(body.limitKmh, 5, 200)) throw new HttpError(400, 'bad_speed_limit');
+    await store.touch(device.id);
+    const sample = { lat: sLat, lon: sLon, speedKmh: body.speedKmh, heading: body.heading ?? null, limitKmh: body.limitKmh ?? null };
+    // Banned devices still get warnings, but their samples are not counted.
+    const result = traffic.ingest(device.id, sample, { record: !store.isBanned(device) });
+    return [200, { ...result, heatmap: traffic.isMaster(device.id), serverTime: now() }];
+  }
+
+  /** The full heatmap, only for devices in TRAFFIC_MASTER_DEVICES. */
+  async function trafficHeatmap(req, url) {
+    if (!config.trafficEnabled) throw new HttpError(404, 'not_found');
+    const { device } = await authenticate(req, url, Buffer.alloc(0));
+    if (!traffic.isMaster(device.id)) throw new HttpError(403, 'forbidden');
+    limit(`heatmap:${device.id}`, config.limits.heatmapDeviceMin);
+    const box = {};
+    for (const [k, check] of [['south', lat], ['north', lat], ['west', lon], ['east', lon]]) {
+      box[k] = Number(url.searchParams.get(k));
+      if (url.searchParams.get(k) === null || !check(box[k])) throw new HttpError(400, 'bad_bbox');
+    }
+    if (box.south > box.north || box.west > box.east || box.north - box.south > 5 || box.east - box.west > 8) throw new HttpError(400, 'bad_bbox');
+    return [200, { cells: traffic.heatmap(box), serverTime: now() }];
+  }
+
   async function route(req, url, ip) {
     const path = url.pathname;
     if (req.method === 'GET' && path === '/health') return [200, { ok: true }];
     if (req.method === 'GET' && path === '/v1/cameras') return sync(url, ip);
     if (req.method === 'GET' && path === '/v1/cameras/pending') return pending(req, url);
     if (req.method === 'GET' && path === '/v1/road-temperature') return roadTemperature(url, ip);
+    if (req.method === 'GET' && path === '/v1/traffic/heatmap') return trafficHeatmap(req, url);
     if (req.method === 'POST') {
       const type = String(req.headers['content-type'] || '').split(';')[0].trim();
       if (type !== 'application/json') throw new HttpError(415, 'json_only');
       if (path === '/v1/devices') return register(req, url, ip);
       if (path === '/v1/cameras') return report(req, url, ip);
       if (path === '/v1/disputes') return dispute(req, url, ip);
+      if (path === '/v1/traffic/samples') return trafficSample(req, url);
       const m = /^\/v1\/cameras\/([A-Za-z0-9_-]{8,32})\/votes$/.exec(path);
       if (m) return vote(req, url, ip, m[1]);
     }
@@ -268,5 +305,5 @@ export function createApp({ db, config, integrity, now = () => Date.now(), log =
     res.end(text);
   }
 
-  return { handle, store, limiter, roadTemp };
+  return { handle, store, limiter, roadTemp, traffic };
 }

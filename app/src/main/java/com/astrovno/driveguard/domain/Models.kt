@@ -6,7 +6,7 @@ import kotlin.math.roundToInt
 
 enum class SpeedUnit { KMH, MPH; val label: String get() = L10n.text(if(this == KMH) "км/ч" else "миль/ч") }
 enum class GpsStatus { IDLE, SEARCHING, AVAILABLE, UNAVAILABLE, DENIED, DISABLED }
-enum class EventType { HAZARD, ROADWORK, ACCIDENT, CAMERA, USER, BRIDGE_HEIGHT, WEIGHT_LIMIT }
+enum class EventType { HAZARD, ROADWORK, ACCIDENT, CAMERA, USER, BRIDGE_HEIGHT, WEIGHT_LIMIT, TRAFFIC_JAM }
 enum class CameraKind { FIXED, MOBILE }
 enum class TruckRestrictionKind { BRIDGE_HEIGHT, WEIGHT_LIMIT }
 enum class OverlaySize { MINI, STANDARD, EXTENDED }
@@ -54,6 +54,10 @@ data class TripDashboardUiState(
     val quality: LocationQualityUiModel = LocationQualityUiModel(), val event: RoadEventUiModel? = null,
     val nearbyEvents: List<RoadEventUiModel> = emptyList(),
     val cameraPromptId: Long? = null,
+    /** Increases on every jam sound: odd/even does not matter, a change means "announce". */
+    val trafficAnnouncement: Int = 0,
+    /** What to announce on the last change of [trafficAnnouncement]: true = jam ahead, false = all clear. */
+    val trafficAnnouncementJam: Boolean = true,
     val error: String? = null, val saving: Boolean = false
 )
 data class MapUiState(val trip: TripDashboardUiState = TripDashboardUiState(), val following: Boolean = true, val loading: Boolean = true, val error: String? = null)
@@ -74,6 +78,8 @@ data class SettingsUiState(
     val overlayX: Int = 24, val overlayY: Int = 100, val language: String = "ru",
     val mapConsent: Boolean = false, val mapNightMode: Boolean = false, val roadDataConsent: Boolean = false,
     val cameraSync: Boolean = true,
+    /** Traffic jam warnings (test mode): speed samples go to the DriveGuard server during a trip. */
+    val trafficJams: Boolean = true,
     val autoStartOnLaunch: Boolean = true, val gpsReadyChime: Boolean = true,
     val germanyMode: Boolean = true,
     val truckHeightM: Float = StandardTruckProfile.HEIGHT_M,
@@ -105,6 +111,7 @@ object AlertPolicy {
         EventType.ACCIDENT -> settings.accidents
         EventType.USER -> settings.userEvents
         EventType.BRIDGE_HEIGHT, EventType.WEIGHT_LIMIT -> settings.truck
+        EventType.TRAFFIC_JAM -> settings.trafficJams
     }
 }
 object FakeRepository {

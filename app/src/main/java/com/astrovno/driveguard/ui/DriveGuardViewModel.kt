@@ -63,6 +63,33 @@ import kotlinx.coroutines.launch
         .catch { emit(MapCameraLayer()) }
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MapCameraLayer())
+    /** This phone's anonymous server id (Settings -> About). */
+    fun deviceId(): String = cameraSync.deviceId
+    /**
+     * Traffic heatmap (test mode), refreshed every 30 s for the visible map area. Only the master
+     * device gets data: the server answers 403 to everybody else, and the flag (also set by the
+     * server) keeps other phones from even asking.
+     */
+    val trafficHeatmap: StateFlow<List<TrafficCell>> = combine(cameraSync.trafficHeatmapAllowed, mapViewport.filterNotNull().debounce(500)) { allowed, v -> allowed to v }
+        .flatMapLatest { (allowed, v) ->
+            if (!allowed) flowOf(emptyList()) else flow {
+                // Pad by a quarter of the view; the server caps the box at 5 x 8 degrees.
+                val cLat = (v.north + v.south) / 2; val cLon = (v.east + v.west) / 2
+                val hLat = minOf((v.north - v.south) * .75, 2.4); val hLon = minOf((v.east - v.west) * .75, 3.9)
+                while (true) {
+                    val result = runCatching {
+                        cameraSync.trafficHeatmap((cLat - hLat).coerceAtLeast(-90.0), (cLon - hLon).coerceAtLeast(-180.0),
+                            (cLat + hLat).coerceAtMost(90.0), (cLon + hLon).coerceAtMost(180.0))
+                    }
+                    result.onSuccess { emit(it) }
+                    if ((result.exceptionOrNull() as? CameraSyncException)?.status == 403) { emit(emptyList()); break }
+                    kotlinx.coroutines.delay(30_000)
+                }
+            }
+        }
+        .catch { emit(emptyList()) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val truckRestrictions = truckRestrictionRepository.restrictions.map { rows -> rows.mapNotNull { row ->
         val type = runCatching { TruckRestrictionKind.valueOf(row.type) }.getOrNull() ?: return@mapNotNull null
         TruckRestrictionUiModel(row.id, row.latitude, row.longitude, type, row.value, row.createdAt)

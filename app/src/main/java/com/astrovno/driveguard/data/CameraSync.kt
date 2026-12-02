@@ -81,6 +81,30 @@ object CameraSyncProtocol {
     }
 }
 
+/** JSON of the traffic endpoints (server/src/traffic.js). */
+object TrafficProtocol {
+    fun answer(root: JSONObject) = CameraSyncClient.TrafficAnswer(
+        warnings = root.optJSONArray("warnings")?.let { a -> (0 until a.length()).map { warning(a.getJSONObject(it)) } }.orEmpty(),
+        cleared = root.optJSONArray("cleared")?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty(),
+        heatmap = root.optBoolean("heatmap")
+    )
+    fun warning(j: JSONObject) = com.astrovno.driveguard.domain.TrafficWarning(
+        id = j.getString("id"), latitude = j.getDouble("lat"), longitude = j.getDouble("lon"),
+        heading = if (j.isNull("heading")) null else j.optInt("heading"), distanceM = j.optDouble("distanceM"),
+        avgSpeedKmh = j.optInt("avgSpeedKmh"), thresholdKmh = j.optInt("thresholdKmh"), devices = j.optInt("devices")
+    )
+    fun cells(root: JSONObject) = root.getJSONArray("cells").let { a ->
+        (0 until a.length()).map { i -> a.getJSONObject(i).let { j ->
+            com.astrovno.driveguard.domain.TrafficCell(
+                latitude = j.getDouble("lat"), longitude = j.getDouble("lon"),
+                heading = if (j.isNull("heading")) null else j.optInt("heading"),
+                devices = j.optInt("devices"), slowDevices = j.optInt("slowDevices"), avgSpeedKmh = j.optInt("avgSpeedKmh"),
+                thresholdKmh = j.optInt("thresholdKmh"), status = j.optString("status"), intensity = j.optDouble("intensity")
+            )
+        } }
+    }
+}
+
 data class RemoteCamera(
     val id: String, val latitude: Double, val longitude: Double, val directionDegrees: Int?, val speedLimitKmh: Int?,
     val createdAt: Long, val expiresAt: Long, val verified: Boolean, val deleted: Boolean,
@@ -151,6 +175,46 @@ class CameraSyncException(val status: Int, val code: String) : Exception("Camera
     suspend fun pending(latitude: Double, longitude: Double): List<RemoteCamera> {
         val path = "/v1/cameras/pending?lat=${"%.5f".format(java.util.Locale.US, latitude)}&lon=${"%.5f".format(java.util.Locale.US, longitude)}"
         return signed("GET", path, null).getJSONArray("cameras").let { a -> (0 until a.length()).map { RemoteCamera.from(a.getJSONObject(it)) } }
+    }
+
+    /** This phone's anonymous id, shown in Settings -> About so it can be made the master device. */
+    val deviceId: String get() = identity.deviceId
+
+    /** Answer to a traffic sample (test mode). [heatmap] is true only for the master device. */
+    data class TrafficAnswer(
+        val warnings: List<com.astrovno.driveguard.domain.TrafficWarning>, val cleared: List<String>, val heatmap: Boolean
+    )
+
+    /** Sends one speed sample; the server answers with jams ahead in this direction and "all clear". */
+    suspend fun trafficSample(latitude: Double, longitude: Double, speedKmh: Double, heading: Int?, limitKmh: Int?): TrafficAnswer {
+        val body = JSONObject().put("lat", latitude).put("lon", longitude)
+            .put("speedKmh", Math.round(speedKmh * 10) / 10.0)
+            .put("heading", heading ?: JSONObject.NULL).put("limitKmh", limitKmh ?: JSONObject.NULL)
+        return TrafficProtocol.answer(signed("POST", "/v1/traffic/samples", body)).also { setHeatmapAllowed(it.heatmap) }
+    }
+
+    private val heatmapAllowedState = kotlinx.coroutines.flow.MutableStateFlow(prefs.getBoolean("traffic_heatmap", false))
+    /**
+     * True only on the master device, as last told by the server (it decides, from its
+     * TRAFFIC_MASTER_DEVICES setting). Remembered so the map can show the heatmap outside a trip.
+     */
+    val trafficHeatmapAllowed: kotlinx.coroutines.flow.StateFlow<Boolean> = heatmapAllowedState
+    private fun setHeatmapAllowed(value: Boolean) {
+        if (heatmapAllowedState.value == value) return
+        heatmapAllowedState.value = value
+        prefs.edit().putBoolean("traffic_heatmap", value).apply()
+    }
+
+    /** Heatmap cells in a box. The server returns 403 for every device except the master. */
+    suspend fun trafficHeatmap(south: Double, west: Double, north: Double, east: Double): List<com.astrovno.driveguard.domain.TrafficCell> {
+        val f = { v: Double -> "%.4f".format(java.util.Locale.US, v) }
+        val path = "/v1/traffic/heatmap?south=${f(south)}&west=${f(west)}&north=${f(north)}&east=${f(east)}"
+        return try {
+            TrafficProtocol.cells(signed("GET", path, null))
+        } catch (e: CameraSyncException) {
+            if (e.status == 403) setHeatmapAllowed(false)
+            throw e
+        }
     }
 
     data class Page(val cameras: List<RemoteCamera>, val cursor: Long, val more: Boolean)
