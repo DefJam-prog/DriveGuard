@@ -35,6 +35,8 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
+import com.astrovno.driveguard.R
 import com.astrovno.driveguard.domain.*
 import com.astrovno.driveguard.ui.components.*
 import com.astrovno.driveguard.ui.theme.*
@@ -45,13 +47,25 @@ private data class TruckSignState(val type: EventType, val value: Double?)
 
 @Composable fun TripDashboardScreen(
     trip: TripDashboardUiState, settings: SettingsUiState, cameras: List<SpeedCameraUiModel>, restrictions: List<TruckRestrictionUiModel>,
+    /** Total cameras in the database; [cameras] holds only the nearby ones. */
+    cameraCount: Int? = null,
     onTrip: () -> Unit, onMap: () -> Unit, onSound: () -> Unit,
     onAddCamera: (Double, Double, CameraKind, Int?, Int?) -> Unit, onDeleteCamera: (Long) -> Unit,
     onConfirmCamera: (Long, Boolean) -> Unit, onGermanyMode: (Boolean) -> Unit,
     onTruckMode: (Boolean) -> Unit = {}, onLightTheme: (Boolean) -> Unit = {},
     overlayVisible: Boolean, onToggleOverlay: () -> Unit, onCameraApproach: (Boolean, Boolean) -> Unit,
     floatingAction: String?, onFloatingActionHandled: () -> Unit,
-    onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit
+    onAddRestriction: (Double, Double, TruckRestrictionKind, Double) -> Unit, onDeleteRestriction: (Long) -> Unit,
+    /** Colours of "straight ahead" cues, drawn by the app at the top screen edge ([TopEdgeGlow]). */
+    onTopEdgeCues: (List<Color>) -> Unit = {},
+    /** Distance (m) and posted limit of the camera shown on screen, for the floating window. */
+    onCameraApproachDetails: (Float?, Int?, Int?) -> Unit = { _, _, _ -> },
+    /** Connection lamp above the speedometer: lit while the DriveGuard server answers. */
+    serverOnline: Boolean = false,
+    /** Estimated road surface temperature for the bubble right of the speed; null hides it. */
+    roadTemperature: com.astrovno.driveguard.data.RoadTemperature? = null,
+    /** "Report a camera that does not exist" at (lat, lon); the callback receives the message to show. */
+    onReportMissingCamera: (Double, Double, (String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val availableHeight = maxHeight
@@ -64,6 +78,9 @@ private data class TruckSignState(val type: EventType, val value: Double?)
         val stripeProgressState = remember { mutableFloatStateOf(0f) }
         val sceneryActive = trip.active && (trip.demo || trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale)
         var addCameraDialog by remember { mutableStateOf(false) }
+        // GPS position frozen when "Add camera" is pressed: the camera is saved exactly there,
+        // not where the car is when the dialog is confirmed.
+        var cameraAddFix by remember { mutableStateOf<Fix?>(null) }
         var cameraListDialog by remember { mutableStateOf(false) }
         var cameraMessage by remember { mutableStateOf<String?>(null) }
         var truckAddChoiceDialog by remember { mutableStateOf(false) }
@@ -94,6 +111,8 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             else nearestApproachingCamera(trip.location, cameras, cameraHeading)
         }
         val context = LocalContext.current
+        // Decode the road-scene bitmaps in the background before the scenery is first shown.
+        LaunchedEffect(Unit) { SceneryImages.preload(context.applicationContext) }
         LaunchedEffect(trip.demo, approach?.camera?.id, settings.sound) {
             if (trip.demo && approach != null && settings.sound) CameraAlertSound.play(context)
         }
@@ -117,7 +136,13 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             cameraHeading?.let { angularDifference(direction.toFloat(), it) <= 90f } ?: true
         } ?: true
         LaunchedEffect(approach?.camera?.id, cameraFacesViewer) { onCameraApproach(approach != null, cameraFacesViewer) }
-        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true) } }
+        // Distance (in the same 50 m steps as shown) and limit for the floating window.
+        val approachStep = approach?.distanceMeters?.let { kotlin.math.round(it / 50f) * 50f }
+        val approachLimit = approach?.camera?.speedLimitKmh
+        // Truck profile: a camera's separate truck limit is shown as an extra sign left of the car limit.
+        val approachTruckLimit = approach?.camera?.truckSpeedLimitKmh?.takeIf { settings.truck }
+        LaunchedEffect(approachStep, approachLimit, approachTruckLimit) { onCameraApproachDetails(approach?.distanceMeters, approachLimit, approachTruckLimit) }
+        DisposableEffect(Unit) { onDispose { onCameraApproach(false, true); onCameraApproachDetails(null, null, null) } }
         val topModeControls: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -173,19 +198,31 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                     stripeProgressState = stripeProgressState,
                     onCameraCenter = { cameraCenter = it }
                 )
-                cameraInfoDistanceMeters?.let { distance ->
-                    CameraApproachBadge(distance, Modifier.align(Alignment.TopCenter).padding(top = 2.dp))
+                // In portrait the camera window sits above the speedometer, between the mode
+                // switches (drawn at the screen level below); landscape keeps it in the speed area.
+                if (landscape) cameraInfoDistanceMeters?.let { distance ->
+                    CameraApproachBadge(distance, settings.unit, cameraFacesViewer, Modifier.align(Alignment.TopStart).padding(top = 2.dp), compact = true)
                 }
                 Column(
                     modifier = if (driving) Modifier.align(Alignment.TopCenter).padding(top = if(compactLayout) (32f * speedScale).dp else 54.dp) else Modifier,
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (driving) 5.dp else 12.dp)
                 ) {
-                    SpeedDisplay(trip.speedMps, settings.unit, Modifier.fillMaxWidth(), danger = settings.speedThresholdKmh > 0 && (trip.speedMps ?: 0f) * 3.6f > settings.speedThresholdKmh, driving = driving, maxFontSp = if(compactLayout) 88f * speedScale / LocalDensity.current.fontScale else null, digitScale = 1.12f)
+                    ServerLamp(serverOnline)
+                    Box(Modifier.fillMaxWidth()) {
+                        // While the bubble is shown, equal space is kept on both sides so the speed stays
+                        // centred and three-digit speeds never run under the bubble.
+                        val bubbleSpace = if (roadTemperature != null) RoadTemperatureBubbleWidth + 4.dp else 0.dp
+                        SpeedDisplay(trip.speedMps, settings.unit, Modifier.fillMaxWidth().padding(horizontal = bubbleSpace), danger = settings.speedThresholdKmh > 0 && (trip.speedMps ?: 0f) * 3.6f > settings.speedThresholdKmh, driving = driving, maxFontSp = if(compactLayout) 88f * speedScale / LocalDensity.current.fontScale else null, digitScale = 1.12f)
+                        roadTemperature?.let {
+                            RoadTemperatureBubble(it, fahrenheit = settings.unit == SpeedUnit.MPH, modifier = Modifier.align(Alignment.CenterEnd))
+                        }
+                    }
                     val shownLimit = approach?.camera?.speedLimitKmh ?: trip.limitKmh
                     val signSize = if(compactLayout) (72f * speedScale).dp else if(driving) 104.dp else 78.dp
                     SpeedAndTruckSigns(
                         limitKmh = shownLimit,
+                        truckLimitKmh = approachTruckLimit,
                         restriction = truckRestrictionSign,
                         unit = settings.unit,
                         size = signSize,
@@ -201,7 +238,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                 trip.speedMps == null -> cameraMessage = L10n.text("Подождите точного GPS-измерения скорости и добавляйте камеру только после полной остановки.")
                 trip.speedMps * 3.6f > 3f && settings.germanyMode -> cameraMessage = L10n.text("Остановитесь в безопасном месте, чтобы добавить камеру в режиме Германии.")
                 !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()) -> cameraMessage = L10n.text("GPS-положение устарело или недостаточно точно.")
-                else -> addCameraDialog = true
+                else -> { cameraAddFix = fix; addCameraDialog = true }
             }
         }
         fun requestRestrictionAdd(kind: TruckRestrictionKind) {
@@ -214,7 +251,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             val action = floatingAction ?: return@LaunchedEffect
             if (!settings.initialized) return@LaunchedEffect
             when (action) {
-                FloatingWindowIntent.ADD_CAMERA -> addCameraDialog = true
+                FloatingWindowIntent.ADD_CAMERA -> { cameraAddFix = trip.location?.takeIf { trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale && TrackingRules.reliable(it, android.os.SystemClock.elapsedRealtimeNanos()) }; addCameraDialog = true }
                 FloatingWindowIntent.ADD_RESTRICTION -> if (settings.truck) restrictionChoiceDialog = true else cameraMessage = L10n.text("Добавление ограничения доступно в профиле грузового автомобиля.")
             }
             onFloatingActionHandled()
@@ -239,7 +276,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
                 }, modifier = Modifier.fillMaxWidth().heightIn(min = if(compactLayout) 48.dp else if(driving) 64.dp else 48.dp)) {
                     Icon(Icons.Outlined.Storage, null, Modifier.size(if(driving) 30.dp else 24.dp))
                     Spacer(Modifier.width(10.dp))
-                    Text(L10n.text("База камер · {0}", cameras.size), fontSize = if(driving) 19.sp else MaterialTheme.typography.labelLarge.fontSize)
+                    Text(L10n.text("База камер · {0}", cameraCount ?: cameras.size), fontSize = if(driving) 19.sp else MaterialTheme.typography.labelLarge.fontSize)
                 }
                 trip.event?.takeIf {
                     AlertPolicy.allowed(it, settings) &&
@@ -265,9 +302,21 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             if(trip.demo) Text(L10n.text("ДЕМОРЕЖИМ · не дорожные данные"), color = DG.Accent, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = if(compactLayout) 2.dp else 8.dp))
             topModeControls()
             speed(Modifier.fillMaxWidth().weight(1f))
-            if (sceneryActive && (settings.road || trip.demo)) RoadStripeExit(stripeProgressState.floatValue, roadBackdropHeight, Modifier.fillMaxWidth().height(if(compactLayout) 12.dp else 16.dp))
+            if (sceneryActive && (settings.road || trip.demo)) RoadStripeExit({ stripeProgressState.floatValue }, roadBackdropHeight, Modifier.fillMaxWidth().height(if(compactLayout) 12.dp else 16.dp))
             else Spacer(Modifier.height(if(compactLayout) 8.dp else if(driving) 12.dp else 20.dp))
             controls()
+        }
+        if (!landscape) AnimatedVisibility(
+            visible = cameraInfoDistanceMeters != null,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(300)),
+            modifier = Modifier.align(Alignment.TopCenter)
+                .padding(top = if (trip.demo) (if (compactLayout) 22.dp else 34.dp) else 4.dp)
+        ) {
+            // Keep the last distance while fading out instead of collapsing to nothing.
+            var lastDistance by remember { mutableFloatStateOf(0f) }
+            cameraInfoDistanceMeters?.let { lastDistance = it }
+            CameraApproachBadge(lastDistance, settings.unit, cameraFacesViewer, compact = compactLayout)
         }
         if (trip.active) CameraApproachOverlay(
             moving = trip.active && (trip.speedMps ?: 0f) * 3.6f > 2f,
@@ -275,25 +324,37 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             distanceMeters = approach?.distanceMeters,
             cameraCenter = cameraCenter.takeIf { settings.road || trip.demo }
         )
-        if (trip.active && settings.road && !trip.demo) FeatheredDirectionArrows(
+        if (trip.active) FeatheredDirectionArrows(
             fix = trip.location,
             heading = cameraHeading,
             camera = approach?.camera,
-            truckRestriction = truckRestrictionEvent,
-            enabled = settings.events && trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale
+            truckRestriction = truckRestrictionEvent.takeIf { settings.road && !trip.demo },
+            // The demo camera has no real position; it is always straight ahead.
+            demoCameraAhead = trip.demo && approach != null,
+            enabled = trip.demo || settings.events && trip.quality.status == GpsStatus.AVAILABLE && !trip.quality.stale,
+            onTopCues = onTopEdgeCues
         )
         if (addCameraDialog) {
+            val frozenHeading = cameraAddFix?.bearing?.takeIf { it.isFinite() }
             CameraAddDialog(
-                currentBearing = cameraHeading,
+                currentBearing = frozenHeading,
                 unit = settings.unit,
-                onDismiss = { addCameraDialog = false },
+                onDismiss = { addCameraDialog = false; cameraAddFix = null },
+                onReportMissing = {
+                    val fix = cameraAddFix ?: trip.location
+                    if (fix == null || trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()))
+                        cameraMessage = L10n.text("Ожидается точное GPS-положение. Сообщить о камере можно, когда GPS подключится.")
+                    else { addCameraDialog = false; cameraAddFix = null; onReportMissingCamera(fix.latitude, fix.longitude) { cameraMessage = it } }
+                },
                 onSave = { type, direction, speedLimit ->
-                    val fix = trip.location
+                    // The position frozen when the button was pressed; checked for freshness at that moment.
+                    val frozen = cameraAddFix
+                    val fix = frozen ?: trip.location
                     when {
-                        fix == null || trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos()) -> cameraMessage = L10n.text("Ожидается точное GPS-положение. Камеру можно сохранить, когда GPS подключится.")
+                        fix == null || frozen == null && (trip.quality.status != GpsStatus.AVAILABLE || trip.quality.stale || !TrackingRules.reliable(fix, android.os.SystemClock.elapsedRealtimeNanos())) -> cameraMessage = L10n.text("Ожидается точное GPS-положение. Камеру можно сохранить, когда GPS подключится.")
                         trip.speedMps == null -> cameraMessage = L10n.text("Подождите точного GPS-измерения скорости и добавляйте камеру только после полной остановки.")
                         trip.speedMps * 3.6f > 3f && settings.germanyMode -> cameraMessage = L10n.text("Остановитесь в безопасном месте, чтобы добавить камеру в режиме Германии.")
-                        else -> { onAddCamera(fix.latitude, fix.longitude, type, cameraDirectionDegrees(direction, cameraHeading), speedLimit); addCameraDialog = false }
+                        else -> { onAddCamera(fix.latitude, fix.longitude, type, cameraDirectionDegrees(direction, fix.bearing?.takeIf { it.isFinite() }), speedLimit); addCameraDialog = false; cameraAddFix = null }
                     }
                 }
             )
@@ -311,7 +372,7 @@ private data class TruckSignState(val type: EventType, val value: Double?)
             onWeight = { restrictionChoiceDialog = false; restrictionDialog = TruckRestrictionKind.WEIGHT_LIMIT },
             onDismiss = { restrictionChoiceDialog = false }
         )
-        if (cameraListDialog) CameraListDialog(cameras, onDeleteCamera, onConfirmCamera, { cameraListDialog = false })
+        if (cameraListDialog) CameraListDialog(cameras, cameraCount ?: cameras.size, onDeleteCamera, onConfirmCamera, { cameraListDialog = false })
         restrictionDialog?.let { kind ->
             TruckRestrictionAddDialog(kind, onDismiss = { restrictionDialog = null }, onSave = { value ->
                 val fix = trip.location
@@ -321,6 +382,15 @@ private data class TruckSignState(val type: EventType, val value: Double?)
         }
         if (restrictionListDialog) TruckRestrictionListDialog(restrictions, onDeleteRestriction) { restrictionListDialog = false }
         trip.cameraPromptId?.let { cameraId ->
+            cameras.firstOrNull { it.id == cameraId && it.type == CameraKind.FIXED && it.underReview }?.let { camera ->
+                AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text(L10n.text("Камера на проверке"), fontSize = 24.sp) },
+                    text = { Text(L10n.text("{0} · направление: {1}. Эта камера ещё установлена? Ответ увидят другие водители: после пяти «есть» камера закрепится, после трёх «нет» исчезнет.", cameraDistance(trip, camera), directionLabel(camera.directionDegrees)), fontSize = 18.sp) },
+                    confirmButton = { TextButton(onClick = { onConfirmCamera(camera.id, true) }, modifier = Modifier.heightIn(min = 60.dp)) { Text(L10n.text("Есть"), fontSize = 18.sp) } },
+                    dismissButton = { TextButton(onClick = { onConfirmCamera(camera.id, false) }, modifier = Modifier.heightIn(min = 60.dp)) { Text(L10n.text("Камеры нет"), color = DG.Danger, fontSize = 18.sp) } }
+                )
+            }
             cameras.firstOrNull { it.id == cameraId && it.type == CameraKind.MOBILE }?.let { camera ->
                 AlertDialog(
                     onDismissRequest = {},
@@ -349,6 +419,8 @@ private data class CameraApproachVisual(val camera: SpeedCameraUiModel, val dist
 
 @Composable private fun SpeedAndTruckSigns(
     limitKmh: Int?,
+    /** Separate truck limit of the camera ahead; slides in to the left of the car limit. */
+    truckLimitKmh: Int?,
     restriction: TruckSignState?,
     unit: SpeedUnit,
     size: androidx.compose.ui.unit.Dp,
@@ -356,6 +428,17 @@ private data class CameraApproachVisual(val camera: SpeedCameraUiModel, val dist
 ) {
     Box(modifier.height(size), contentAlignment = Alignment.Center) {
         SpeedLimitSign(limitKmh, size = size, unit = unit)
+        // Keep the last value while sliding out instead of collapsing to an empty sign.
+        var lastTruckLimit by remember { mutableStateOf(truckLimitKmh) }
+        truckLimitKmh?.let { lastTruckLimit = it }
+        AnimatedVisibility(
+            visible = truckLimitKmh != null,
+            enter = slideInHorizontally(initialOffsetX = { -it }) + fadeIn(tween(360)),
+            exit = slideOutHorizontally(targetOffsetX = { -it }) + fadeOut(tween(240)),
+            modifier = Modifier.align(Alignment.Center).offset(x = -size * .92f)
+        ) {
+            TruckSpeedLimitCard(lastTruckLimit, size = size, unit = unit)
+        }
         AnimatedVisibility(
             visible = restriction != null,
             enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(tween(360)),
@@ -375,13 +458,17 @@ private data class EdgeArrowCue(val side: EdgeArrowSide, val color: Color)
     heading: Float?,
     camera: SpeedCameraUiModel?,
     truckRestriction: RoadEventUiModel?,
-    enabled: Boolean
+    demoCameraAhead: Boolean = false,
+    enabled: Boolean,
+    onTopCues: (List<Color>) -> Unit
 ) {
-    val cues = remember(fix, heading, camera?.id, truckRestriction?.id, enabled) {
-        if (!enabled || fix == null || heading?.isFinite() != true) emptyList()
+    val allCues = remember(fix, heading, camera?.id, truckRestriction?.id, enabled, demoCameraAhead) {
+        if (!enabled) emptyList()
+        else if (demoCameraAhead) listOf(EdgeArrowCue(EdgeArrowSide.UP, CAMERA_CUE_GREEN))
+        else if (fix == null || heading?.isFinite() != true) emptyList()
         else buildList {
             camera?.let {
-                directionCue(fix, heading, it.latitude, it.longitude, Color(0xFF2BD978))?.let(::add)
+                directionCue(fix, heading, it.latitude, it.longitude, CAMERA_CUE_GREEN)?.let(::add)
             }
             truckRestriction?.let { event ->
                 val latitude = event.latitude
@@ -392,6 +479,13 @@ private data class EdgeArrowCue(val side: EdgeArrowSide, val color: Color)
             }
         }
     }
+    // "Ahead" cues are drawn by the app at the very top of the screen, behind the header
+    // (see TopEdgeGlow); only side/behind cues are drawn inside the dashboard.
+    val topColors = remember(allCues) { allCues.filter { it.side == EdgeArrowSide.UP }.map { it.color } }
+    val latestOnTopCues by rememberUpdatedState(onTopCues)
+    LaunchedEffect(topColors) { latestOnTopCues(topColors) }
+    DisposableEffect(Unit) { onDispose { latestOnTopCues(emptyList()) } }
+    val cues = remember(allCues) { allCues.filter { it.side != EdgeArrowSide.UP } }
     AnimatedVisibility(
         visible = cues.isNotEmpty(),
         enter = fadeIn(tween(220)),
@@ -434,84 +528,78 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawFeatheredEdgeAr
 ) {
     val width = size.width
     val height = size.height
+    // A wide glowing triangle hugging the screen edge, its apex pointing towards the target.
     val path = android.graphics.Path()
     when (side) {
-        EdgeArrowSide.UP -> {
+        EdgeArrowSide.UP, EdgeArrowSide.DOWN -> {
             val cx = width * .5f + crossOffset
-            val tipY = height * .018f
-            val headY = height * .17f
-            val shaftY = height * .29f
-            val headHalf = width * .43f
-            val shaftHalf = width * .12f
-            path.moveTo(cx, tipY)
-            path.lineTo(cx + headHalf, headY)
-            path.lineTo(cx + shaftHalf, headY)
-            path.lineTo(cx + shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, headY)
-            path.lineTo(cx - headHalf, headY)
+            val edgeY = if (side == EdgeArrowSide.UP) height * .004f else height * .996f
+            val depth = height * .085f
+            val baseY = if (side == EdgeArrowSide.UP) edgeY + depth else edgeY - depth
+            val half = width * .46f
+            path.moveTo(cx, edgeY)
+            path.lineTo(cx + half, baseY)
+            path.lineTo(cx - half, baseY)
             path.close()
         }
-        EdgeArrowSide.DOWN -> {
-            val cx = width * .5f + crossOffset
-            val tipY = height * .982f
-            val headY = height * .83f
-            val shaftY = height * .71f
-            val headHalf = width * .43f
-            val shaftHalf = width * .12f
-            path.moveTo(cx, tipY)
-            path.lineTo(cx + headHalf, headY)
-            path.lineTo(cx + shaftHalf, headY)
-            path.lineTo(cx + shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, shaftY)
-            path.lineTo(cx - shaftHalf, headY)
-            path.lineTo(cx - headHalf, headY)
-            path.close()
-        }
-        EdgeArrowSide.RIGHT -> {
+        EdgeArrowSide.LEFT, EdgeArrowSide.RIGHT -> {
             val cy = height * .5f + crossOffset
-            val tipX = width * .982f
-            val headX = width * .83f
-            val shaftX = width * .71f
-            val headHalf = height * .43f
-            val shaftHalf = height * .12f
-            path.moveTo(tipX, cy)
-            path.lineTo(headX, cy + headHalf)
-            path.lineTo(headX, cy + shaftHalf)
-            path.lineTo(shaftX, cy + shaftHalf)
-            path.lineTo(shaftX, cy - shaftHalf)
-            path.lineTo(headX, cy - shaftHalf)
-            path.lineTo(headX, cy - headHalf)
-            path.close()
-        }
-        EdgeArrowSide.LEFT -> {
-            val cy = height * .5f + crossOffset
-            val tipX = width * .018f
-            val headX = width * .17f
-            val shaftX = width * .29f
-            val headHalf = height * .43f
-            val shaftHalf = height * .12f
-            path.moveTo(tipX, cy)
-            path.lineTo(headX, cy + headHalf)
-            path.lineTo(headX, cy + shaftHalf)
-            path.lineTo(shaftX, cy + shaftHalf)
-            path.lineTo(shaftX, cy - shaftHalf)
-            path.lineTo(headX, cy - shaftHalf)
-            path.lineTo(headX, cy - headHalf)
+            val edgeX = if (side == EdgeArrowSide.LEFT) width * .006f else width * .994f
+            val depth = width * .14f
+            val baseX = if (side == EdgeArrowSide.LEFT) edgeX + depth else edgeX - depth
+            val half = height * .2f
+            path.moveTo(edgeX, cy)
+            path.lineTo(baseX, cy + half)
+            path.lineTo(baseX, cy - half)
             path.close()
         }
     }
+    drawGlowPath(path, color, size.minDimension * .05f)
+}
+
+/** Outer soft glow, then a brighter, slightly blurred core. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGlowPath(path: android.graphics.Path, color: Color, glow: Float) {
     val nativeCanvas = drawContext.canvas.nativeCanvas
-    val edgeSoftness = size.minDimension * .075f
-    listOf(edgeSoftness, edgeSoftness * .58f).forEachIndexed { index, blurRadius ->
+    listOf(glow to .55f, glow * .3f to .5f).forEach { (blurRadius, alpha) ->
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = color.copy(alpha = if (index == 0) .17f else .12f).toArgb()
+            this.color = color.copy(alpha = alpha).toArgb()
             style = android.graphics.Paint.Style.FILL
             maskFilter = android.graphics.BlurMaskFilter(blurRadius, android.graphics.BlurMaskFilter.Blur.NORMAL)
         }
         nativeCanvas.drawPath(path, paint)
     }
 }
+
+/**
+ * "Camera ahead" cue: a glowing triangle across the header bar at the very top of the screen,
+ * apex pointing up, so it does not cover the mode switches or the camera window.
+ * Fills [modifier]'s bounds (the header area); the apex sits [top] below its upper edge
+ * (i.e. just under the status bar) and the base on its bottom edge.
+ */
+@Composable fun TopEdgeGlow(colors: List<Color>, top: androidx.compose.ui.unit.Dp, modifier: Modifier = Modifier) {
+    var lastColors by remember { mutableStateOf(colors) }
+    if (colors.isNotEmpty()) lastColors = colors
+    AnimatedVisibility(visible = colors.isNotEmpty(), enter = fadeIn(tween(220)), exit = fadeOut(tween(220)), modifier = modifier) {
+        Canvas(Modifier.fillMaxSize()) {
+            val apexY = top.toPx()
+            val baseY = size.height
+            lastColors.forEachIndexed { index, color ->
+                val spread = if (lastColors.size < 2) 0f else if (index == 0) -.24f else .24f
+                val cx = size.width * (.5f + spread)
+                val half = size.width * .46f
+                val path = android.graphics.Path().apply {
+                    moveTo(cx, apexY)
+                    lineTo(cx + half, baseY)
+                    lineTo(cx - half, baseY)
+                    close()
+                }
+                drawGlowPath(path, color, size.minDimension * .12f)
+            }
+        }
+    }
+}
+
+private val CAMERA_CUE_GREEN = Color(0xFF2BD978)
 
 private const val TEST_CAMERA_ID = Long.MIN_VALUE + 47L
 
@@ -535,17 +623,41 @@ private fun nearestApproachingCamera(fix: Fix?, cameras: List<SpeedCameraUiModel
     }.minByOrNull { it.distanceMeters }
 }
 
-@Composable private fun CameraApproachBadge(distanceMeters: Float, modifier: Modifier = Modifier) {
+/** Camera alert window: camera picture with the distance in large red digits. */
+@Composable private fun CameraApproachBadge(
+    distanceMeters: Float,
+    unit: SpeedUnit,
+    facesViewer: Boolean,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val text = Format.cameraDistance(distanceMeters.toDouble(), unit)
     Surface(
-        modifier = modifier.size(width = 82.dp, height = 48.dp),
-        color = DG.Surface,
+        modifier = modifier
+            .width(if (compact) 112.dp else 136.dp)
+            .semantics { contentDescription = L10n.text("Камера через {0}", text) },
+        color = DG.Surface.copy(alpha = .94f),
         contentColor = DG.Text,
-        shape = RoundedCornerShape(14.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, DG.Outline)
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(1.5.dp, DG.Danger.copy(alpha = .55f)),
+        shadowElevation = 6.dp
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(20.dp), tint = DG.Accent)
-            Text(Format.distance(distanceMeters.toDouble()), fontSize = 11.sp, color = DG.Text, maxLines = 1)
+        Column(Modifier.padding(vertical = 6.dp, horizontal = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Image(
+                painter = sceneryPainter(if (facesViewer) R.drawable.speed_camera_head_front_lidar_v1 else R.drawable.speed_camera_head_rear_lidar_v1),
+                contentDescription = null,
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                modifier = Modifier.size(if (compact) 52.dp else 68.dp)
+            )
+            Text(
+                text,
+                color = DG.Danger,
+                fontSize = if (compact) 26.sp else 34.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
         }
     }
 }
@@ -730,8 +842,9 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
     CameraDirectionChoice.OPPOSITE -> "Встречно"
 })
 
-@Composable private fun CameraAddDialog(currentBearing: Float?, unit: SpeedUnit, onDismiss: () -> Unit, onSave: (CameraKind, CameraDirectionChoice, Int?) -> Unit) {
-    var type by remember { mutableStateOf(CameraKind.FIXED) }
+@Composable private fun CameraAddDialog(currentBearing: Float?, unit: SpeedUnit, onDismiss: () -> Unit, onReportMissing: () -> Unit, onSave: (CameraKind, CameraDirectionChoice, Int?) -> Unit) {
+    // Mobile is the default: most cameras drivers mark on the road are temporary.
+    var type by remember { mutableStateOf(CameraKind.MOBILE) }
     val directions = CameraDirectionChoice.entries
     var selectedDirection by remember { mutableStateOf(CameraDirectionChoice.BOTH) }
     var selectedSpeedLimit by remember { mutableStateOf<Int?>(null) }
@@ -801,6 +914,13 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
                     OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f).heightIn(min = 58.dp)) { Text(L10n.text("Отмена"), fontSize = 18.sp) }
                     Button(onClick = { onSave(type, selectedDirection, selectedSpeedLimit) }, modifier = Modifier.weight(1f).heightIn(min = 58.dp)) { Text(L10n.text("Сохранить"), fontSize = 18.sp) }
                 }
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(onClick = onReportMissing, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) {
+                    Icon(Icons.Outlined.Close, null, tint = DG.Danger, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(L10n.text("Сообщить о несуществующей камере"), fontSize = 17.sp, color = DG.Danger)
+                }
+                Text(L10n.text("Ближайшая камера в радиусе 100 м от вас будет скрыта и отправлена на проверку другим водителям."), Modifier.fillMaxWidth().padding(top = 6.dp), color = DG.Secondary, fontSize = 14.sp)
             }
         }
     }
@@ -861,13 +981,14 @@ private fun cameraDirectionChoiceLabel(choice: CameraDirectionChoice) = L10n.tex
     }
 }
 
-@Composable private fun CameraListDialog(cameras: List<SpeedCameraUiModel>, delete: (Long) -> Unit, confirm: (Long, Boolean) -> Unit, onDismiss: () -> Unit) {
+@Composable private fun CameraListDialog(cameras: List<SpeedCameraUiModel>, total: Int, delete: (Long) -> Unit, confirm: (Long, Boolean) -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(L10n.text("База камер · {0}", cameras.size)) },
+        title = { Text(L10n.text("База камер · {0}", total)) },
         text = {
-            if (cameras.isEmpty()) Text(L10n.text("Камер пока нет. Добавьте запись с текущего GPS-положения."))
+            if (cameras.isEmpty()) Text(L10n.text(if (total > 0) "Рядом с вами камер нет. Все камеры базы видны на карте." else "Камер пока нет. Добавьте запись с текущего GPS-положения."))
             else Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(L10n.text("Рядом с вами (до 5 км): {0}", cameras.size), color = DG.Secondary)
                 cameras.forEach { camera ->
                     Panel(Modifier.fillMaxWidth()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -920,3 +1041,68 @@ private fun cameraDistance(trip: TripDashboardUiState, camera: SpeedCameraUiMode
 ) } }
 
 
+
+/** Small lamp above the speedometer: green while the DriveGuard server is reachable, dim when offline. */
+@Composable private fun ServerLamp(online: Boolean) {
+    Box(
+        Modifier.size(10.dp).clip(androidx.compose.foundation.shape.CircleShape)
+            .background(if (online) Color(0xFF34C759) else DG.Outline.copy(alpha = .5f))
+            .semantics { contentDescription = L10n.text(if (online) "Сервер на связи" else "Офлайн-режим") }
+    )
+}
+private val RoadTemperatureBubbleWidth = 58.dp
+
+/**
+ * Small bubble right of the speed: estimated road surface temperature (Open-Meteo model value for
+ * the ~10 km area, not a road sensor). Blue with a snowflake when ice is possible. Tap for details
+ * and the data source.
+ */
+@Composable private fun RoadTemperatureBubble(value: com.astrovno.driveguard.data.RoadTemperature, fahrenheit: Boolean, modifier: Modifier = Modifier) {
+    val protocol = com.astrovno.driveguard.data.RoadTemperatureProtocol
+    val ice = value.surfaceC <= protocol.ICE_RISK_C
+    val iceColor = Color(0xFF4FC3F7)
+    val label = protocol.label(value.surfaceC, fahrenheit)
+    var details by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    Column(
+        modifier.width(RoadTemperatureBubbleWidth).clip(shape)
+            .background(if (ice) iceColor.copy(alpha = .16f) else DG.Surface.copy(alpha = .92f))
+            .border(1.5.dp, if (ice) iceColor else DG.Outline, shape)
+            .clickable { details = true }
+            .padding(vertical = 6.dp)
+            .semantics { contentDescription = L10n.text("Температура дороги, оценка: {0}", label) },
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (ice) Icon(Icons.Outlined.AcUnit, null, tint = iceColor, modifier = Modifier.size(11.dp).padding(end = 1.dp))
+            Text(L10n.text("дорога"), color = DG.Secondary, fontSize = 10.sp, maxLines = 1)
+        }
+        Text(label, color = if (ice) iceColor else DG.Text, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+    }
+    if (details) AlertDialog(
+        onDismissRequest = { details = false },
+        confirmButton = { TextButton(onClick = { details = false }) { Text(L10n.text("Понятно")) } },
+        title = { Text(L10n.text("Температура дороги ≈ {0}", label)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                value.airC?.let { Text(L10n.text("Воздух: {0}", protocol.label(it, fahrenheit))) }
+                Text(L10n.text("Это оценка погодной модели для района около 10 км (температура поверхности земли), а не датчик в асфальте. Мосты и тень бывают холоднее, асфальт на солнце — теплее."))
+                if (ice) Text(L10n.text("Возможен гололёд."), color = iceColor, fontWeight = FontWeight.Bold)
+                Text(L10n.text("Данные: Open-Meteo.com (CC BY 4.0)"), color = DG.Secondary, fontSize = 12.sp)
+            }
+        }
+    )
+}
+/** Speed limit for trucks: the usual round sign with a small truck badge above it. */
+@Composable private fun TruckSpeedLimitCard(limitKmh: Int?, size: androidx.compose.ui.unit.Dp, unit: SpeedUnit) {
+    Box(Modifier.size(size).semantics { contentDescription = L10n.text("Ограничение для грузовиков: {0}", limitKmh ?: "—") }, contentAlignment = Alignment.Center) {
+        SpeedLimitSign(limitKmh, size = size * .86f, unit = unit, modifier = Modifier.align(Alignment.BottomCenter))
+        Box(
+            Modifier.align(Alignment.TopCenter).size(size * .34f).clip(androidx.compose.foundation.shape.CircleShape)
+                .background(Color.White).border(2.dp, Color.Black, androidx.compose.foundation.shape.CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Outlined.LocalShipping, null, tint = Color.Black, modifier = Modifier.size(size * .22f))
+        }
+    }
+}

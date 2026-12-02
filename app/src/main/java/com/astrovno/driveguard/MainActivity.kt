@@ -16,6 +16,7 @@ import androidx.activity.viewModels
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -46,6 +47,8 @@ import kotlinx.coroutines.delay
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT), navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.rgb(8,15,22)))
         if(Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        // The screen stays on while DriveGuard is open in the foreground (the flag has no effect once it is hidden).
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         floatingWindowAction.value = intent?.getStringExtra(FloatingWindowIntent.EXTRA_ACTION)
         setContent {
             val themeSettings by model.settings.collectAsStateWithLifecycle()
@@ -88,10 +91,13 @@ import kotlinx.coroutines.delay
 @Composable fun DriveGuardApp(vm: DriveGuardViewModel, overlay: OverlayController, testVoice: () -> Unit, floatingActions: kotlinx.coroutines.flow.StateFlow<String?>, consumeFloatingAction: () -> Unit) {
     val trip by vm.trip.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val serverOnline by vm.serverOnline.collectAsStateWithLifecycle()
+    val roadTemperature by vm.roadTemperature.collectAsStateWithLifecycle()
     val trips by vm.trips.collectAsStateWithLifecycle()
     val history by vm.history.collectAsStateWithLifecycle()
     val events by vm.events.collectAsStateWithLifecycle()
     val cameras by vm.cameras.collectAsStateWithLifecycle()
+    val cameraCount by vm.cameraCount.collectAsStateWithLifecycle()
     val truckRestrictions by vm.truckRestrictions.collectAsStateWithLifecycle()
     val overlayVisible by overlay.visible.collectAsStateWithLifecycle()
     val floatingAction by floatingActions.collectAsStateWithLifecycle()
@@ -168,11 +174,19 @@ import kotlinx.coroutines.delay
         else overlayInfo = true
     }
     val topTitle = when { route == "history" -> L10n.text("История"); route.startsWith("settings") -> L10n.text("Настройки"); route.startsWith("details") -> L10n.text("Поездка"); else -> "DriveGuard" }
-    DriveGuardScaffold(top = { DriveGuardTopBar(topTitle, back = route.startsWith("settings") || route.startsWith("details"), onMenu = { if(route.startsWith("settings") || route.startsWith("details")) nav.popBackStack() else menu = true }, onSettings = if(route.startsWith("settings")) null else { { navigate("settings") } }) },
+    var topEdgeCues by remember { mutableStateOf(emptyList<androidx.compose.ui.graphics.Color>()) }
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    DriveGuardScaffold(top = {
+        // The "camera ahead" glow sits behind the header's title and icons.
+        Box(Modifier.background(DG.Background)) {
+            TopEdgeGlow(if (route == "trip") topEdgeCues else emptyList(), top = statusBarTop, modifier = Modifier.matchParentSize())
+            DriveGuardTopBar(topTitle, back = route.startsWith("settings") || route.startsWith("details"), onMenu = { if(route.startsWith("settings") || route.startsWith("details")) nav.popBackStack() else menu = true }, onSettings = if(route.startsWith("settings")) null else { { navigate("settings") } }, containerColor = androidx.compose.ui.graphics.Color.Transparent)
+        }
+    },
         bottom = { if(route == "map" || route == "history") DriveGuardBottomNavigation(route, ::navigate) }) { padding ->
         val duration = if(settings.reduceMotion) 0 else 200
         NavHost(nav, startDestination = "trip", modifier = Modifier.padding(padding), enterTransition = { fadeIn(tween(duration)) }, exitTransition = { fadeOut(tween(duration)) }) {
-            composable("trip") { TripDashboardScreen(displayTrip,settings,cameras,truckRestrictions, onTrip = { if(visualDemo) visualDemo = false else if(trip.active) stopConfirm = true else start() }, onMap = { navigate("map") }, onSound = { vm.set("sound",!settings.sound) }, onAddCamera = vm::addCamera, onDeleteCamera = vm::deleteCamera, onConfirmCamera = vm::confirmCamera, onGermanyMode = { vm.set("germanyMode",it) }, onTruckMode = { vm.set("truck",it) }, onLightTheme = { vm.set("lightTheme",it) }, overlayVisible = overlayVisible, onToggleOverlay = ::toggleOverlay, onCameraApproach = overlay::setCameraApproachAlert, floatingAction = floatingAction, onFloatingActionHandled = consumeFloatingAction, onAddRestriction = vm::addTruckRestriction, onDeleteRestriction = vm::deleteTruckRestriction) }
+            composable("trip") { TripDashboardScreen(displayTrip,settings,cameras,truckRestrictions, onTrip = { if(visualDemo) visualDemo = false else if(trip.active) stopConfirm = true else start() }, onMap = { navigate("map") }, onSound = { vm.set("sound",!settings.sound) }, onAddCamera = vm::addCamera, onDeleteCamera = vm::deleteCamera, onConfirmCamera = vm::confirmCamera, onGermanyMode = { vm.set("germanyMode",it) }, onTruckMode = { vm.set("truck",it) }, onLightTheme = { vm.set("lightTheme",it) }, overlayVisible = overlayVisible, onToggleOverlay = ::toggleOverlay, onCameraApproach = overlay::setCameraApproachAlert, floatingAction = floatingAction, onFloatingActionHandled = consumeFloatingAction, onAddRestriction = vm::addTruckRestriction, onDeleteRestriction = vm::deleteTruckRestriction, onTopEdgeCues = { topEdgeCues = it }, onCameraApproachDetails = { d, l, t -> overlay.setCameraApproachDetails(d, l, t) }, cameraCount = cameraCount, serverOnline = serverOnline, roadTemperature = roadTemperature, onReportMissingCamera = vm::reportMissingCamera) }
             composable("map") {
                 // The OSM snapshot can contain hundreds of thousands of rows. Subscribe to
                 // its location-bounded query only while the map screen is actually visible;
@@ -181,8 +195,16 @@ import kotlinx.coroutines.delay
                 val mapTruckRestrictions = remember(truckRestrictions, osmTruckRestrictions) {
                     truckRestrictions + osmTruckRestrictions
                 }
+                // All cameras in the database: points in the visible area when zoomed in,
+                // SQL grid clusters when zoomed out (see DriveGuardViewModel.mapCameras).
+                val mapCameras by vm.mapCameras.collectAsStateWithLifecycle()
+                // Traffic heatmap (test mode): empty on every phone except the server's master device.
+                val trafficCells by vm.trafficHeatmap.collectAsStateWithLifecycle()
                 MapScreen(
-                trip, settings, cameras, mapTruckRestrictions,
+                trip, settings, mapCameras.cameras, mapTruckRestrictions,
+                cameraClusters = mapCameras.clusters,
+                trafficCells = trafficCells,
+                onViewportChanged = vm::setMapViewport,
                 consent = { vm.set("mapConsent", true) },
                 addCamera = { latitude, longitude, type, direction, limit ->
                     if (!trip.active) vm.addCamera(latitude, longitude, type, direction, limit)
@@ -204,7 +226,7 @@ import kotlinx.coroutines.delay
             fun androidx.navigation.NavGraphBuilder.settingsPage(path: String) {
                 composable(path) { entry -> SettingsScreen(settings,entry.arguments?.getString("section"), { navigate("settings/$it") },
                     { k,v -> vm.set(k,v) }, { k,v -> vm.set(k,v) }, { k,v -> vm.set(k,v) }, { k,v -> vm.set(k,v) },
-                    overlayVisible, ::toggleOverlay, overlay::resetPosition, testVoice, vm::clear, { visualDemo = !visualDemo; navigate("trip") }) }
+                    overlayVisible, ::toggleOverlay, overlay::resetPosition, testVoice, vm::clear, { visualDemo = !visualDemo; navigate("trip") }, vm::deviceId) }
             }
             settingsPage("settings"); settingsPage("settings/{section}")
         }

@@ -19,6 +19,10 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Shared temporary cameras (see server/README.md).
+        buildConfigField("String", "CAMERA_SYNC_URL", "\"https://driveguard.tavomiestas.lt\"")
+        // Google Cloud project number linked in Play Console; 0 disables Play Integrity tokens.
+        buildConfigField("long", "PLAY_INTEGRITY_PROJECT_NUMBER", "0L")
     }
 
     buildTypes {
@@ -51,6 +55,7 @@ dependencies {
     ksp("com.google.dagger:hilt-compiler:2.60.1")
     implementation("org.maplibre.gl:android-sdk:13.7.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.android.play:integrity:1.4.0")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

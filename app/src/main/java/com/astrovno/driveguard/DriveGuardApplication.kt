@@ -16,7 +16,7 @@ import javax.inject.Singleton
 @Module @InstallIn(SingletonComponent::class)
 object AppModule {
     @Provides @Singleton fun database(@ApplicationContext context: Context): DriveGuardDatabase =
-        Room.databaseBuilder(context, DriveGuardDatabase::class.java, "driveguard.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10).build()
+        Room.databaseBuilder(context, DriveGuardDatabase::class.java, "driveguard.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14).build()
     @Provides fun trips(database: DriveGuardDatabase): TripDao = database.trips()
     @Provides fun cameras(database: DriveGuardDatabase): SpeedCameraDao = database.cameras()
     @Provides fun truckRestrictions(database: DriveGuardDatabase): TruckRestrictionDao = database.truckRestrictions()
@@ -81,6 +81,31 @@ object AppModule {
     private val MIGRATION_9_10 = object : Migration(9, 10) {
         override fun migrate(db: SupportSQLiteDatabase) {
             db.execSQL("CREATE INDEX IF NOT EXISTS `index_osm_truck_restrictions_latitude_longitude` ON `osm_truck_restrictions` (`latitude`, `longitude`)")
+        }
+    }
+    private val MIGRATION_10_11 = object : Migration(10, 11) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_speed_cameras_latitude_longitude` ON `speed_cameras` (`latitude`, `longitude`)")
+        }
+    }
+    private val MIGRATION_11_12 = object : Migration(11, 12) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Shared temporary cameras from the DriveGuard camera server.
+            db.execSQL("ALTER TABLE `speed_cameras` ADD COLUMN `remoteId` TEXT")
+            db.execSQL("ALTER TABLE `speed_cameras` ADD COLUMN `verified` INTEGER NOT NULL DEFAULT 1")
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_speed_cameras_remoteId` ON `speed_cameras` (`remoteId`)")
+        }
+    }
+    private val MIGRATION_12_13 = object : Migration(12, 13) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Cameras that drivers reported as non-existent.
+            db.execSQL("ALTER TABLE `speed_cameras` ADD COLUMN `hidden` INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+    private val MIGRATION_13_14 = object : Migration(13, 14) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Truck speed limit (OSM maxspeed:hgv); filled by the next snapshot re-import.
+            db.execSQL("ALTER TABLE `speed_cameras` ADD COLUMN `truckSpeedLimitKmh` INTEGER")
         }
     }
 }

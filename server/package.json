@@ -1,0 +1,18 @@
+{
+  "name": "driveguard-server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Anonymous temporary speed-camera sync for the DriveGuard Android app",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.2.17"
+  }
+}
