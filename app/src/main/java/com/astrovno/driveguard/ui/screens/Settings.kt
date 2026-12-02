@@ -48,7 +48,9 @@ private fun Modifier.semanticsLabel(title: String): Modifier = this.then(Modifie
 }
 @Composable fun SettingsScreen(s: SettingsUiState, section: String?, navigate: (String) -> Unit,
     bool: (String, Boolean) -> Unit, integer: (String, Int) -> Unit, decimal: (String, Float) -> Unit, string: (String, String) -> Unit,
-    overlayVisible: Boolean, toggleOverlay: () -> Unit, resetOverlay: () -> Unit, testVoice: () -> Unit, clearHistory: () -> Unit, demo: () -> Unit) {
+    overlayVisible: Boolean, toggleOverlay: () -> Unit, resetOverlay: () -> Unit, testVoice: () -> Unit, clearHistory: () -> Unit, demo: () -> Unit,
+    /** Anonymous id of this phone on the DriveGuard server (for the master-device allowlist). */
+    deviceId: () -> String = { "" }) {
     var clearConfirm by remember { mutableStateOf(false) }
     var trackConfirm by remember { mutableStateOf(false) }
     var otherCountryConfirm by remember { mutableStateOf(false) }
@@ -102,6 +104,7 @@ private fun Modifier.semanticsLabel(title: String): Modifier = this.then(Modifie
                 SettingsSwitchRow(L10n.text("Загружать карту из интернета"), s.mapConsent, L10n.text("OpenStreetMap получает IP и область карты")) { bool("mapConsent", it) }
                 SettingsSwitchRow(L10n.text("Запрашивать дорожные данные OSM"), s.roadDataConsent, L10n.text("При поездке GPS-область передаётся для дорожных событий. Знаки ограничений грузовика загружаются вместе с приложением и работают локально.")) { bool("roadDataConsent", it) }
                 SettingsSwitchRow(L10n.text("Обмен мобильными камерами"), s.cameraSync, L10n.text("Без аккаунта. Отмеченные в поездке мобильные камеры и ответы «есть / нет» отправляются на сервер DriveGuard вместе с координатами. Камеры других водителей загружаются для района поездки и показываются после подтверждения несколькими устройствами.")) { bool("cameraSync", it) }
+                SettingsSwitchRow(L10n.text("Предупреждения о заторах (тест)"), s.trafficJams, L10n.text("Тестовый режим. Во время поездки каждые 15 с на сервер DriveGuard отправляются координаты, скорость и направление, без аккаунта. Сервер хранит их не дольше 5 минут только в памяти и предупреждает о заторах впереди по вашему направлению.")) { bool("trafficJams", it) }
                 SettingsRow(L10n.text("Офлайн-карты"), L10n.text("Нет подключённого поставщика"), Icons.Outlined.Download) { navigate("offline") }
                 SettingsRow(L10n.text("Дорожные объекты"), L10n.text("Настроить разрешённые категории")) { navigate("events") }
             }
@@ -143,6 +146,14 @@ private fun Modifier.semanticsLabel(title: String): Modifier = this.then(Modifie
                 SettingsRow(L10n.text("Источники и лицензии"), "MapLibre, OpenStreetMap, AndroidX", Icons.Outlined.Description) { navigate("licenses") }
                 SettingsRow(L10n.text("Конфиденциальность"), L10n.text("Локальное хранение данных"), Icons.Outlined.PrivacyTip) { navigate("privacy") }
                 SettingsRow(L10n.text("Юридическая информация"), L10n.text("Ограничения и точность"), Icons.Outlined.Gavel) { navigate("legal") }
+                val id = remember { runCatching(deviceId).getOrDefault("") }
+                if (id.isNotEmpty()) {
+                    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                    var copied by remember { mutableStateOf(false) }
+                    SettingsRow(L10n.text("ID устройства"), if (copied) L10n.text("Скопировано: {0}", id) else id, Icons.Outlined.Fingerprint) {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(id)); copied = true
+                    }
+                }
             }
             "licenses" -> Panel {
                 Text(L10n.text("Открытые компоненты"), style = MaterialTheme.typography.titleLarge)

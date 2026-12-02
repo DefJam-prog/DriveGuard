@@ -11,7 +11,7 @@ import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
 
-@Singleton class TripSessionManager @Inject constructor(private val location: LocationRepository, private val preferences: SettingsRepository, private val history: HistoryRepository, private val roadData: RoadDataRepository, private val cameraRepository: SpeedCameraRepository, private val restrictionRepository: TruckRestrictionRepository, private val osmRestrictionRepository: OsmTruckRestrictionRepository) {
+@Singleton class TripSessionManager @Inject constructor(private val location: LocationRepository, private val preferences: SettingsRepository, private val history: HistoryRepository, private val roadData: RoadDataRepository, private val cameraRepository: SpeedCameraRepository, private val restrictionRepository: TruckRestrictionRepository, private val osmRestrictionRepository: OsmTruckRestrictionRepository, private val cameraSync: CameraSyncClient) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val lock = Mutex()
     private val mutable = MutableStateFlow(TripDashboardUiState())
@@ -27,6 +27,11 @@ import javax.inject.Singleton
     private var sharedCameraSync: Job? = null
     private var sharedCameraSyncAt = 0L
     private var tripId: Long? = null
+    // Traffic jams (test mode), see TrafficJams.kt and server/src/traffic.js.
+    private val trafficSampler = TrafficSampler()
+    private val trafficTracker = TrafficJamTracker()
+    private var trafficJob: Job? = null
+    private var trafficAnswerAt = 0L
     private var previous: Fix? = null
     private var startedElapsed = 0L
     private var trackAt = 0L
@@ -103,6 +108,7 @@ import javax.inject.Singleton
         startedElapsed = SystemClock.elapsedRealtime(); previous = null; trackAt = 0
         cameraAlertsReported.clear()
         cameraDistanceSamples.clear()
+        resetTraffic()
         sharedCameraSyncAt = 0L
         roadLookup?.cancel(); roadLookup = null
         if (!demo) roadData.reset()
@@ -147,6 +153,7 @@ import javax.inject.Singleton
         mutable.update { it.copy(speedMps = fix.speedMps, maxSpeedMps = maxOf(it.maxSpeedMps, fix.speedMps ?: 0f), location = fix,
             distanceMeters = it.distanceMeters + delta, quality = LocationQualityUiModel(GpsStatus.AVAILABLE, fix.accuracy)) }
         updateLocalWarnings(fix)
+        maybeSendTrafficSample(fix)
         // Shared temporary cameras: at trip start and then every few minutes.
         val wallNow = System.currentTimeMillis()
         if (settings.value.cameraSync && sharedCameraSync?.isActive != true && wallNow - sharedCameraSyncAt >= SHARED_CAMERA_SYNC_INTERVAL_MS) {
@@ -298,13 +305,67 @@ import javax.inject.Singleton
             )
         }
         val others = state.value.nearbyEvents.filterNot(::isLocalRestrictionEvent)
-        val allEvents = (others + cameraEvents + restrictionEvents).sortedBy { it.meters ?: Double.MAX_VALUE }
+        val allEvents = (others + cameraEvents + restrictionEvents + trafficEvents(fix, now)).sortedBy { it.meters ?: Double.MAX_VALUE }
         val visibleEvent = allEvents.firstOrNull { AlertPolicy.allowed(it, prefs) }
         mutable.update { it.copy(nearbyEvents = allEvents, event = visibleEvent, cameraPromptId = promptId) }
     }
 
     private fun isLocalRestrictionEvent(event: RoadEventUiModel): Boolean =
-        event.type == EventType.CAMERA || event.type == EventType.BRIDGE_HEIGHT || event.type == EventType.WEIGHT_LIMIT
+        event.type == EventType.CAMERA || event.type == EventType.BRIDGE_HEIGHT || event.type == EventType.WEIGHT_LIMIT ||
+            event.type == EventType.TRAFFIC_JAM
+
+    /**
+     * Sends a speed sample every 15 s during a real trip (not the demo) while traffic warnings are
+     * on. The answer carries jams ahead in this direction and "all clear" for jams that dissolved.
+     */
+    private fun maybeSendTrafficSample(fix: Fix) {
+        if (!settings.value.trafficJams || state.value.demo) return
+        val speedMps = fix.speedMps?.takeIf { it.isFinite() && it >= 0f } ?: return
+        val now = System.currentTimeMillis()
+        val speedKmh = speedMps * 3.6f
+        val heading = trafficSampler.heading(speedKmh, fix.bearing, now)
+        if (trafficJob?.isActive == true || !trafficSampler.due(fix.latitude, fix.longitude, speedKmh, now)) return
+        val limit = TrafficRules.limitFor(state.value.limitKmh, fix.latitude, fix.longitude, heading?.toFloat(),
+            cameraRows.value.map { TrafficRules.CameraLimit(it.latitude, it.longitude, it.directionDegrees, it.speedLimitKmh) })
+        trafficJob = scope.launch {
+            val answer = runCatching { cameraSync.trafficSample(fix.latitude, fix.longitude, speedKmh.toDouble(), heading, limit) }
+                .onFailure { android.util.Log.w("DriveGuard", "Traffic sample failed", it) }
+                .getOrNull() ?: return@launch
+            if (!state.value.active || !settings.value.trafficJams) return@launch
+            val answeredAt = System.currentTimeMillis()
+            trafficAnswerAt = answeredAt
+            when (trafficTracker.apply(answer.warnings, answer.cleared, answeredAt)) {
+                TrafficJamTracker.Announcement.JAM_AHEAD -> mutable.update { it.copy(trafficAnnouncement = it.trafficAnnouncement + 1, trafficAnnouncementJam = true) }
+                TrafficJamTracker.Announcement.ALL_CLEAR -> mutable.update { it.copy(trafficAnnouncement = it.trafficAnnouncement + 1, trafficAnnouncementJam = false) }
+                TrafficJamTracker.Announcement.NONE -> Unit
+            }
+            state.value.location?.let { updateLocalWarnings(it) }
+        }
+    }
+
+    /** The jam warning (or the short "all clear") as a road event, with the distance from [fix]. */
+    private fun trafficEvents(fix: Fix, now: Long): List<RoadEventUiModel> {
+        if (!settings.value.trafficJams) return emptyList()
+        val source = L10n.text("DriveGuard · тестовый режим")
+        // No fresh answer (offline): do not keep showing an old jam.
+        val jam = trafficTracker.current?.takeIf { now - trafficAnswerAt <= TRAFFIC_ANSWER_MAX_AGE_MS }
+        if (jam != null) return listOf(RoadEventUiModel(
+            id = "traffic-${jam.id}", type = EventType.TRAFFIC_JAM, title = L10n.text("Затор впереди"),
+            meters = TrafficRules.distanceM(fix.latitude, fix.longitude, jam.latitude, jam.longitude), source = source, updatedAt = now,
+            latitude = jam.latitude, longitude = jam.longitude,
+            details = L10n.text("Средняя скорость {0} км/ч · устройств: {1}", jam.avgSpeedKmh, jam.devices)
+        ))
+        if (trafficTracker.showAllClear(now)) return listOf(RoadEventUiModel(
+            id = "traffic-clear-${trafficTracker.allClearUntil}", type = EventType.TRAFFIC_JAM, title = L10n.text("Затор впереди рассосался"),
+            meters = null, source = source, updatedAt = now, details = L10n.text("Движение восстановилось")
+        ))
+        return emptyList()
+    }
+
+    private fun resetTraffic() {
+        trafficJob?.cancel(); trafficJob = null
+        trafficSampler.reset(); trafficTracker.reset(); trafficAnswerAt = 0L
+    }
 
     private fun Double.exceedsTruckProfile(kind: TruckRestrictionKind): Boolean {
         return when (kind) {
@@ -363,6 +424,7 @@ import javax.inject.Singleton
             roadLookup?.cancel(); roadLookup = null
             cameraAlertsReported.clear()
             cameraDistanceSamples.clear()
+            resetTraffic()
             mutable.update { it.copy(active = false, saving = false, speedMps = null, event = null, nearbyEvents = emptyList(), cameraPromptId = null, limitKmh = null, quality = LocationQualityUiModel(GpsStatus.IDLE, stale = it.location != null)) }
         }
         onDone()
@@ -378,6 +440,7 @@ private const val CAMERA_PASS_CLEARANCE_M = 20f
 private const val CAMERA_AWAY_DISTANCE_DELTA_M = 1f
 private const val CAMERA_AWAY_HEADING_THRESHOLD_DEGREES = 100f
 private const val TRUCK_RESTRICTION_ALERT_RADIUS_M = 2_000f
+private const val TRAFFIC_ANSWER_MAX_AGE_MS = 60_000L
 
 private data class CameraDistanceSample(val distanceMeters: Float, val elapsedNanos: Long)
 

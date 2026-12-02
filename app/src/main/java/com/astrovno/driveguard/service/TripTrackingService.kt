@@ -34,6 +34,7 @@ import java.util.Locale
     private val flashCameraAlertsPlayed = mutableSetOf<String>()
     private var lastTruckRestrictionEventId: String? = null
     private var lastCameraPromptId: Long? = null
+    private var lastTrafficAnnouncement = 0
     private var stopping = false
     override fun onCreate() {
         super.onCreate()
@@ -58,6 +59,7 @@ import java.util.Locale
         scope.launch { combine(session.state, session.settings) { trip, prefs -> trip to prefs }.collect { (trip,prefs) ->
             if (!trip.active) {
                 gpsReadyAnnounced = false
+                lastTrafficAnnouncement = trip.trafficAnnouncement
                 closeCameraAlertsPlayed.clear()
                 flashCameraAlertsPlayed.clear()
             }
@@ -85,6 +87,22 @@ import java.util.Locale
                 if (truckRestrictionEvent?.id != lastTruckRestrictionEventId) {
                     lastTruckRestrictionEventId = truckRestrictionEvent?.id
                     if (truckRestrictionEvent != null && prefs.sound) playCameraTone()
+                }
+                if (trip.trafficAnnouncement != lastTrafficAnnouncement) {
+                    // Traffic jam ahead / all clear (test mode): one tone, and the voice if enabled.
+                    lastTrafficAnnouncement = trip.trafficAnnouncement
+                    if (prefs.trafficJams && prefs.events && prefs.sound) {
+                        playCameraTone()
+                        if (prefs.voice && voiceReady) {
+                            val jam = trip.trafficAnnouncementJam
+                            voice?.language = Locale.forLanguageTag(prefs.voiceLanguage)
+                            voice?.speak(when (prefs.voiceLanguage) {
+                                "en" -> if (jam) "Traffic jam ahead" else "The traffic jam ahead has cleared"
+                                "de" -> if (jam) "Stau voraus" else "Der Stau voraus hat sich aufgelöst"
+                                else -> if (jam) "Впереди затор" else "Затор впереди рассосался"
+                            }, TextToSpeech.QUEUE_ADD, null, "traffic")
+                        }
+                    }
                 }
                 if (trip.cameraPromptId != lastCameraPromptId) {
                     lastCameraPromptId = trip.cameraPromptId

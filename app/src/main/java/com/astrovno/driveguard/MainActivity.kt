@@ -197,9 +197,12 @@ import kotlinx.coroutines.delay
                 // All cameras in the database: points in the visible area when zoomed in,
                 // SQL grid clusters when zoomed out (see DriveGuardViewModel.mapCameras).
                 val mapCameras by vm.mapCameras.collectAsStateWithLifecycle()
+                // Traffic heatmap (test mode): empty on every phone except the server's master device.
+                val trafficCells by vm.trafficHeatmap.collectAsStateWithLifecycle()
                 MapScreen(
                 trip, settings, mapCameras.cameras, mapTruckRestrictions,
                 cameraClusters = mapCameras.clusters,
+                trafficCells = trafficCells,
                 onViewportChanged = vm::setMapViewport,
                 consent = { vm.set("mapConsent", true) },
                 addCamera = { latitude, longitude, type, direction, limit ->
@@ -222,7 +225,7 @@ import kotlinx.coroutines.delay
             fun androidx.navigation.NavGraphBuilder.settingsPage(path: String) {
                 composable(path) { entry -> SettingsScreen(settings,entry.arguments?.getString("section"), { navigate("settings/$it") },
                     { k,v -> vm.set(k,v) }, { k,v -> vm.set(k,v) }, { k,v -> vm.set(k,v) }, { k,v -> vm.set(k,v) },
-                    overlayVisible, ::toggleOverlay, overlay::resetPosition, testVoice, vm::clear, { visualDemo = !visualDemo; navigate("trip") }) }
+                    overlayVisible, ::toggleOverlay, overlay::resetPosition, testVoice, vm::clear, { visualDemo = !visualDemo; navigate("trip") }, vm::deviceId) }
             }
             settingsPage("settings"); settingsPage("settings/{section}")
         }

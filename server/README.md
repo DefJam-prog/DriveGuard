@@ -34,6 +34,8 @@ X-DG-Signature: base64 DER ECDSA-SHA256 over
 | GET | `/v1/cameras/pending?lat=&lon=` | yes | unconfirmed cameras within 5 km, for confirmation |
 | GET | `/v1/cameras?since=&south=&west=&north=&east=` | no | change feed of confirmed cameras and deletions; `cursor` is the next `since` |
 | POST | `/v1/disputes` | yes | `{osmId, lat, lon, reporterLat, reporterLon}` "this OSM camera does not exist" (opens/joins a review) |
+| POST | `/v1/traffic/samples` | yes | `{lat, lon, speedKmh, heading?, limitKmh?}` speed sample (test mode); returns `{warnings, cleared, heatmap}` |
+| GET | `/v1/traffic/heatmap?south=&west=&north=&east=` | yes, master only | heatmap cells; 403 for every device not in `TRAFFIC_MASTER_DEVICES` |
 | GET | `/health` | no | liveness |
 
 ## Camera types
@@ -45,6 +47,33 @@ X-DG-Signature: base64 DER ECDSA-SHA256 over
 - **OSM** (review of an OpenStreetMap camera, by `osm_id`): opened by "camera does not exist"; the report counts as
   the first "gone" (`DISPUTE_COUNTS_AS_DENIAL`). 3 "gone" hide the OSM camera in every app; 3 "still there" by
   others close the review.
+
+## Traffic jams (test mode)
+
+Code: `src/traffic.js`, settings `TRAFFIC_*` in `src/config.js`. Held **in memory only**: samples older than
+5 min are dropped, a restart forgets everything, and no track is stored, only grid segments.
+
+- **Sample:** during a trip the app sends position, speed, travel direction (the last reliable GPS heading,
+  so a stopped car keeps its direction) and the posted limit if known (OSM `maxspeed`, else the limit of a
+  camera on the same road within 300 m) every 15 s. A phone standing still for over 10 min stops sending.
+- **Slow:** speed below `limit × 0.4`, clamped to 10–50 km/h (50 → 20, 100 → 40, 130 → 50 km/h). Without a
+  known limit: below 20 km/h (`TRAFFIC_FALLBACK_KMH`). Traffic lights and junctions are *not* excluded.
+- **Segment:** 150 m grid cell + one of 8 travel directions, so each carriageway is separate.
+- **Jam:** at least `TRAFFIC_MIN_DEVICES` (2) different phones slow in the segment within 5 min, and at least
+  60 % of the phones there slow. For testing alone set `TRAFFIC_MIN_DEVICES=1`.
+- **Warning:** a driver gets the jam when it is ahead within 1 km (the camera alert radius), within 60° of
+  straight ahead, and the jam's direction matches the driver's within 45°. Oncoming traffic is never warned.
+  A jam the driver has passed is forgotten beyond 2 km.
+- **All clear:** when a phone passes the segment at normal speed after the last slow report (or no slow
+  report arrives for 10 min), the jam is cleared; every driver who was warned gets its id in `cleared`
+  on their next sample. The heatmap cell fades out over 5 min.
+- **Master device:** only device ids in `TRAFFIC_MASTER_DEVICES` (comma separated, in `.env`) get
+  `heatmap: true` and may call `/v1/traffic/heatmap`; all others get 403. The app shows its id under
+  Settings → About → "ID устройства". To register it:
+  ```sh
+  echo 'TRAFFIC_MASTER_DEVICES=<the 32-character id>' >> ~/driveguard/server/.env
+  pm2 restart driveguard-api --update-env
+  ```
 
 ## Abuse protection
 

@@ -117,7 +117,7 @@ import kotlinx.coroutines.launch
 @Composable fun RoadEventCard(event: RoadEventUiModel, onClick: (() -> Unit)? = null) {
     Panel(Modifier.fillMaxWidth().then(if(onClick != null) Modifier.clickable(onClick = onClick) else Modifier)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(when(event.type) { EventType.CAMERA -> Icons.Outlined.PhotoCamera; EventType.ROADWORK -> Icons.Outlined.Construction; else -> Icons.Outlined.WarningAmber }, null, Modifier.size(32.dp), tint = DG.Accent)
+            Icon(when(event.type) { EventType.CAMERA -> Icons.Outlined.PhotoCamera; EventType.ROADWORK -> Icons.Outlined.Construction; EventType.TRAFFIC_JAM -> Icons.Outlined.Traffic; else -> Icons.Outlined.WarningAmber }, null, Modifier.size(32.dp), tint = DG.Accent)
             Box(Modifier.width(3.dp).height(40.dp).background(DG.Accent, RoundedCornerShape(2.dp)))
             Column(Modifier.weight(1f)) {
                 Text(if(event.demo) L10n.text("Дорожные работы") else event.title, style = MaterialTheme.typography.titleMedium)

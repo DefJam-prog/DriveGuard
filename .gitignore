@@ -31,3 +31,6 @@ replay_pid*
 
 # Tool attachments
 .codex-attachments/
+
+# Node
+node_modules/
