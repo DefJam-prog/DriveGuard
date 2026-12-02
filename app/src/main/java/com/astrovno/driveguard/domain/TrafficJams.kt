@@ -65,7 +65,7 @@ class TrafficSampler {
     private var stillSince: Long? = null
     private var stillLat = 0.0
     private var stillLon = 0.0
-    private var lastSentAt = 0L
+    private var lastSentAt: Long? = null
 
     /** Direction of travel: the current GPS bearing while moving, else the last good one. */
     fun heading(speedKmh: Float, bearing: Float?, now: Long): Int? {
@@ -86,12 +86,13 @@ class TrafficSampler {
         if (!stillHere) stillSince = null
         else if (since == null) { stillSince = now; stillLat = latitude; stillLon = longitude }
         if (stillSince?.let { now - it > TrafficRules.STATIONARY_STOP_MS } == true) return false
-        if (now - lastSentAt < TrafficRules.SAMPLE_INTERVAL_MS) return false
+        val last = lastSentAt
+        if (last != null && now - last < TrafficRules.SAMPLE_INTERVAL_MS) return false
         lastSentAt = now
         return true
     }
 
-    fun reset() { heading = null; headingAt = 0L; stillSince = null; lastSentAt = 0L }
+    fun reset() { heading = null; headingAt = 0L; stillSince = null; lastSentAt = null }
 }
 
 data class TrafficWarning(
