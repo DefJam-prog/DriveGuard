@@ -19,7 +19,8 @@ import javax.inject.Singleton
     private val cameraRows = MutableStateFlow<List<SpeedCameraEntity>>(emptyList())
     private val restrictionRows = MutableStateFlow<List<TruckRestrictionEntity>>(emptyList())
     private val cameraAlertsReported = mutableSetOf<Long>()
-    private val cameraDistanceSamples = mutableMapOf<Long, CameraDistanceSample>()
+    private var lastCameraFix: Fix? = null
+    private var previousCameraFix: Fix? = null
     val settings = preferences.settings.onEach { L10n.language = if(it.language == "en") "en" else "ru" }.stateIn(scope, SharingStarted.Eagerly, SettingsUiState())
     private var ticker: Job? = null
     private var collector: Job? = null
@@ -64,7 +65,6 @@ import javax.inject.Singleton
                 cameraRows.value = rows.filter { it.expiresAt == null || it.expiresAt > now }
                 val liveIds = cameraRows.value.mapTo(mutableSetOf()) { it.id }
                 cameraAlertsReported.retainAll(liveIds)
-                cameraDistanceSamples.keys.retainAll(liveIds)
                 mutable.update { state -> state.copy(cameraPromptId = state.cameraPromptId?.takeIf(liveIds::contains)) }
                 val current = state.value.location
                 if (state.value.active && current != null) updateLocalWarnings(current)
@@ -102,7 +102,7 @@ import javax.inject.Singleton
         val now = System.currentTimeMillis()
         startedElapsed = SystemClock.elapsedRealtime(); previous = null; trackAt = 0
         cameraAlertsReported.clear()
-        cameraDistanceSamples.clear()
+        lastCameraFix = null; previousCameraFix = null
         sharedCameraSyncAt = 0L
         roadLookup?.cancel(); roadLookup = null
         if (!demo) roadData.reset()
@@ -196,45 +196,68 @@ import javax.inject.Singleton
         var promptId = state.value.cameraPromptId.takeIf { cameraEnabled }
         val now = System.currentTimeMillis()
         val cameraEvents = mutableListOf<RoadEventUiModel>()
+        // Positions of the last two GPS fixes: this function also runs when camera rows change,
+        // so the previous position must be the previous fix, not the previous call.
+        if (lastCameraFix?.elapsedNanos != fix.elapsedNanos) { previousCameraFix = lastCameraFix; lastCameraFix = fix }
+        val previousFix = previousCameraFix
+        val heading = fix.bearing?.takeIf { it.isFinite() }
+        val candidates = mutableListOf<Pair<SpeedCameraEntity, Double>>()
         if (cameraEnabled) for (camera in cameraRows.value) {
             val kind = runCatching { CameraKind.valueOf(camera.type) }.getOrDefault(CameraKind.FIXED)
-            // Shared fixed cameras and OSM cameras under review ask the driver once whether they exist.
+            // Mobile cameras, shared fixed cameras and OSM cameras under review ask drivers whether they exist.
             val underReview = camera.remoteId != null && !camera.verified
             val asks = kind == CameraKind.MOBILE || underReview
-            val meters = FloatArray(3)
-            Location.distanceBetween(fix.latitude, fix.longitude, camera.latitude, camera.longitude, meters)
-            val distance = meters[0].toDouble()
+            val distance = CameraAlertRules.distanceMeters(fix.latitude, fix.longitude, camera.latitude, camera.longitude)
             if (distance > CAMERA_REARM_DISTANCE_M) {
                 cameraAlertsReported.remove(camera.id)
-                cameraDistanceSamples.remove(camera.id)
-                if (promptId == camera.id && !asks) promptId = null
-                continue
-            }
-            val previousSample = cameraDistanceSamples[camera.id]
-            val isNewFix = previousSample?.elapsedNanos != fix.elapsedNanos
-            val distanceIncreasing = isNewFix && previousSample != null &&
-                distance > previousSample.distanceMeters + CAMERA_AWAY_DISTANCE_DELTA_M
-            if (isNewFix) cameraDistanceSamples[camera.id] = CameraDistanceSample(distance.toFloat(), fix.elapsedNanos)
-            val bearingToCamera = meters[1].let { ((it % 360f) + 360f) % 360f }
-            val bearingDifference = fix.bearing?.takeIf { it.isFinite() }?.let { heading ->
-                val normalizedHeading = ((heading % 360f) + 360f) % 360f
-                val raw = kotlin.math.abs(normalizedHeading - bearingToCamera)
-                minOf(raw, 360f - raw)
-            }
-            val hasPassed = distance > CAMERA_PASS_CLEARANCE_M && distanceIncreasing &&
-                bearingDifference != null && bearingDifference > CAMERA_AWAY_HEADING_THRESHOLD_DEGREES
-            if (hasPassed) {
                 if (promptId == camera.id) promptId = null
                 continue
             }
-            if (distance > CAMERA_PASS_CLEARANCE_M &&
-                (bearingDifference == null || bearingDifference > CAMERA_AHEAD_ANGLE_DEGREES)) continue
-            if (distance > CAMERA_ALERT_RADIUS_M || !directionMatches(camera.directionDegrees, fix.bearing)) continue
-            if (!asks) cameraAlertsReported.add(camera.id)
-            else if (camera.id !in cameraAlertsReported && promptId == null) {
-                promptId = camera.id
-                cameraAlertsReported.add(camera.id)
+            val offset = heading?.let { CameraAlertRules.offset(fix.latitude, fix.longitude, it, camera.latitude, camera.longitude) }
+            val zone = when {
+                offset != null -> CameraAlertRules.zone(offset)
+                distance <= CameraAlertRules.CLOSE_M -> CameraAlertRules.Zone.CLOSE
+                else -> CameraAlertRules.Zone.OUTSIDE // no heading (standing still): only the camera right here
             }
+            val applies = CameraAlertRules.directionMatches(camera.directionDegrees, heading, eitherWay = camera.osmId != null)
+            if (asks && applies && camera.id !in cameraAlertsReported && promptId == null) {
+                // Ask only when the driver has just passed the camera closely and could see it.
+                val previousOffset = if (heading != null && previousFix != null)
+                    CameraAlertRules.offset(previousFix.latitude, previousFix.longitude, heading, camera.latitude, camera.longitude) else null
+                val passed = if (offset != null) CameraAlertRules.passedClose(previousOffset, offset) else distance <= CameraAlertRules.ASK_PASS_M
+                if (passed) {
+                    promptId = camera.id
+                    cameraAlertsReported.add(camera.id)
+                }
+            }
+            // An unanswered question goes away once the camera is more than 200 m behind or off the road.
+            val gone = if (offset != null) zone == CameraAlertRules.Zone.OUTSIDE else distance > CameraAlertRules.BEHIND_M
+            if (promptId == camera.id && gone) promptId = null
+            if (!applies || (zone != CameraAlertRules.Zone.AHEAD && zone != CameraAlertRules.Zone.CLOSE)) continue
+            candidates += camera to distance
+        }
+        // The same camera is often in the data twice (OSM and a driver's report, or two OSM nodes):
+        // alert once. Prefer drivers' cameras, then the lower id, so the shown camera does not
+        // switch between the two on every fix (each switch replayed the alert sound).
+        val kept = mutableListOf<Pair<SpeedCameraEntity, Double>>()
+        for (candidate in candidates.sortedWith(compareBy<Pair<SpeedCameraEntity, Double>>({ it.first.osmId != null }, { it.first.id }))) {
+            val (camera, _) = candidate
+            val duplicateOf = kept.indexOfFirst { (other, _) ->
+                CameraAlertRules.distanceMeters(other.latitude, other.longitude, camera.latitude, camera.longitude) <= CameraAlertRules.DUPLICATE_M &&
+                    CameraAlertRules.sameDirection(other.directionDegrees, camera.directionDegrees)
+            }
+            if (duplicateOf < 0) { kept += candidate; continue }
+            val (other, otherDistance) = kept[duplicateOf]
+            kept[duplicateOf] = other.copy(
+                speedLimitKmh = other.speedLimitKmh ?: camera.speedLimitKmh,
+                truckSpeedLimitKmh = other.truckSpeedLimitKmh ?: camera.truckSpeedLimitKmh,
+                directionDegrees = other.directionDegrees ?: camera.directionDegrees
+            ) to otherDistance
+        }
+        for ((camera, distance) in kept) {
+            val kind = runCatching { CameraKind.valueOf(camera.type) }.getOrDefault(CameraKind.FIXED)
+            val underReview = camera.remoteId != null && !camera.verified
+            if (kind != CameraKind.MOBILE && !underReview) cameraAlertsReported.add(camera.id)
             cameraEvents += RoadEventUiModel(
                 id = "camera-${camera.id}", type = EventType.CAMERA,
                 title = L10n.text(when {
@@ -313,14 +336,6 @@ import javax.inject.Singleton
         }
     }
 
-    private fun directionMatches(direction: Int?, bearing: Float?): Boolean {
-        if (direction == null) return true
-        val heading = bearing?.takeIf { it.isFinite() }?.let { ((it % 360f) + 360f) % 360f } ?: return false
-        val difference = kotlin.math.abs(heading - direction)
-        val angle = minOf(difference, 360f - difference)
-        return angle <= CAMERA_DIRECTION_TOLERANCE_DEGREES || angle >= 180f - CAMERA_DIRECTION_TOLERANCE_DEGREES
-    }
-
     private fun directionText(degrees: Int): String = when (degrees) {
         0 -> L10n.text("север")
         45 -> L10n.text("северо-восток")
@@ -362,22 +377,15 @@ import javax.inject.Singleton
             tripId = null; previous = null
             roadLookup?.cancel(); roadLookup = null
             cameraAlertsReported.clear()
-            cameraDistanceSamples.clear()
+            lastCameraFix = null; previousCameraFix = null
             mutable.update { it.copy(active = false, saving = false, speedMps = null, event = null, nearbyEvents = emptyList(), cameraPromptId = null, limitKmh = null, quality = LocationQualityUiModel(GpsStatus.IDLE, stale = it.location != null)) }
         }
         onDone()
     } } }
 }
 
-private const val CAMERA_ALERT_RADIUS_M = 1_000f
 private const val CAMERA_REARM_DISTANCE_M = 2_000f
 private const val SHARED_CAMERA_SYNC_INTERVAL_MS = 3 * 60_000L
-private const val CAMERA_DIRECTION_TOLERANCE_DEGREES = 65f
-private const val CAMERA_AHEAD_ANGLE_DEGREES = 105f
-private const val CAMERA_PASS_CLEARANCE_M = 20f
-private const val CAMERA_AWAY_DISTANCE_DELTA_M = 1f
-private const val CAMERA_AWAY_HEADING_THRESHOLD_DEGREES = 100f
 private const val TRUCK_RESTRICTION_ALERT_RADIUS_M = 2_000f
 
-private data class CameraDistanceSample(val distanceMeters: Float, val elapsedNanos: Long)
 

@@ -31,6 +31,8 @@ import java.util.Locale
     private var gpsReadyAnnounced = false
     private var lastCameraEventId: String? = null
     private val closeCameraAlertsPlayed = mutableSetOf<String>()
+    /** When the "camera ahead" sound last played for each camera (elapsed realtime, ms). */
+    private val farCameraAlertPlayedAt = mutableMapOf<String, Long>()
     private val flashCameraAlertsPlayed = mutableSetOf<String>()
     private var lastTruckRestrictionEventId: String? = null
     private var lastCameraPromptId: Long? = null
@@ -59,6 +61,7 @@ import java.util.Locale
             if (!trip.active) {
                 gpsReadyAnnounced = false
                 closeCameraAlertsPlayed.clear()
+                farCameraAlertPlayedAt.clear()
                 flashCameraAlertsPlayed.clear()
             }
             if(trip.active) {
@@ -68,7 +71,13 @@ import java.util.Locale
                 val cameraEvent = trip.nearbyEvents.firstOrNull { it.type == EventType.CAMERA && AlertPolicy.allowed(it, prefs) }
                 if (cameraEvent?.id != lastCameraEventId) {
                     lastCameraEventId = cameraEvent?.id
-                    if (cameraEvent != null && (cameraEvent.meters ?: 0.0) > 100.0 && prefs.sound) {
+                    // A camera that drops out for a fix or two (GPS noise at the edge of the corridor)
+                    // and comes back is the same alert: no second sound for it within a few minutes.
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val lastPlayed = cameraEvent?.let { farCameraAlertPlayedAt[it.id] }
+                    if (cameraEvent != null && (cameraEvent.meters ?: 0.0) > 100.0 && prefs.sound &&
+                        (lastPlayed == null || nowMs - lastPlayed >= CAMERA_ALERT_REPEAT_MS)) {
+                        farCameraAlertPlayedAt[cameraEvent.id] = nowMs
                         CameraAlertSound.play(this@TripTrackingService)
                     }
                 }
@@ -222,3 +231,4 @@ private const val NOTIFICATION_ID = 1001
 private const val TRIP_CHANNEL = "trip_active"
 private const val ACTION_RESHOW = "RESHOW_NOTIFICATION"
 private const val ACTION_STOP_AND_EXIT = "STOP_AND_EXIT"
+private const val CAMERA_ALERT_REPEAT_MS = 3 * 60_000L

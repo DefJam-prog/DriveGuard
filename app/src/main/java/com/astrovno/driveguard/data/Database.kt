@@ -412,7 +412,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
     private suspend fun importBundledOsmSnapshotOnce() = withContext(Dispatchers.IO) {
         val prefs = contextPrefs()
         // Bump when the snapshot or its parsing changes (v2: country speed codes, mph, ranges).
-        val snapshotVersion = "2026-11-25T13:09:00Z+maxspeed-v3-hgv"
+        val snapshotVersion = "2026-11-25T13:09:00Z+maxspeed-v3-hgv+direction-v4"
         if (prefs.getString("snapshot_version", null) == snapshotVersion) return@withContext
         try {
             // Re-import bundled rows so their fields are parsed again; keep ones under review or hidden.
@@ -564,20 +564,7 @@ fun kotlinx.coroutines.flow.Flow<Pair<Double, Double>>.cameraQueryCentres(): kot
             (longitude + cacheLonDelta).coerceAtMost(180.0)
         )
     }
-    private fun parseOsmDirection(raw: String): Int? {
-        raw.trim().toIntOrNull()?.let { return it.takeIf { degrees -> degrees in 0..359 } }
-        return when (raw.trim().lowercase()) {
-            "n", "north" -> 0
-            "ne", "northeast" -> 45
-            "e", "east" -> 90
-            "se", "southeast" -> 135
-            "s", "south" -> 180
-            "sw", "southwest" -> 225
-            "w", "west" -> 270
-            "nw", "northwest" -> 315
-            else -> null
-        }
-    }
+    private fun parseOsmDirection(raw: String): Int? = OsmDirection.parse(raw)
     /**
      * Saves a camera locally and, when [shareFrom] (the phone's own position, which the server
      * checks against the camera point) is given, shares it with other drivers. Mobile cameras are
